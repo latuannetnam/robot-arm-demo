@@ -25,8 +25,9 @@ class ViewerPlugin(plugin.ViewerPlugin):
     bar_scale: float = 1.0
     cyl_scale: float = 1.0
     enable_barrier: bool = False
-    active_cam: str = "wrist_cam"
+    active_cam: str = "overhead_cam"
     window_open: bool = True
+    _user_selected_cam: bool = False
 
     telemetry: user_messages.VisionTelemetrySnapshot = (
         user_messages.VisionTelemetrySnapshot()
@@ -39,6 +40,11 @@ class ViewerPlugin(plugin.ViewerPlugin):
         self, snapshot: user_messages.VisionTelemetrySnapshot
     ) -> None:
         self.telemetry = snapshot
+        if not self._user_selected_cam and snapshot.active_cam in (
+            "overhead_cam",
+            "wrist_cam",
+        ):
+            self.active_cam = snapshot.active_cam
 
     @messages.handler
     def on_update(self, event: messages.UpdateEvent) -> None:
@@ -126,21 +132,23 @@ class ViewerPlugin(plugin.ViewerPlugin):
             self._send_config()
 
     def build_camera_gui(self) -> None:
-        imgui.TextUnformatted("Camera View:")
-        imgui.SameLine()
-        if imgui.RadioButton(
-            "Wrist Cam###ViewWristCam", self.active_cam == "wrist_cam"
-        ):
-            self.active_cam = "wrist_cam"
-            self._send_config()
+        imgui.TextUnformatted("Camera:")
         imgui.SameLine()
         if imgui.RadioButton(
             "Overhead Cam###ViewOverheadCam", self.active_cam == "overhead_cam"
         ):
+            self._user_selected_cam = True
             self.active_cam = "overhead_cam"
             self._send_config()
+        imgui.SameLine()
+        if imgui.RadioButton(
+            "Wrist Cam###ViewWristCam", self.active_cam == "wrist_cam"
+        ):
+            self._user_selected_cam = True
+            self.active_cam = "wrist_cam"
+            self._send_config()
 
-        disp_w, disp_h = 288.0, 216.0
+        disp_w, disp_h = 264.0, 198.0
         snap = self.telemetry
         if self._cam_tex_id > 0:
             imgui.Image(self._cam_tex_id, imgui.Vec2(disp_w, disp_h))
@@ -185,28 +193,32 @@ class ViewerPlugin(plugin.ViewerPlugin):
     def build_telemetry_gui(self) -> None:
         t = self.telemetry
         imgui.TextUnformatted(f"FSM: {t.fsm_state}  |  {t.status_note}")
-        if imgui.BeginTable("TelemetryTable###SO101TelTable", 2):
+        table_flags = int(imgui.TableFlags.SizingFixedFit) | int(
+            imgui.TableFlags.PadOuterX
+        )
+        if imgui.BeginTable("TelemetryTable###SO101TelTable", 4, table_flags):
             try:
                 rows = (
-                    ("Target", t.target_name or "-"),
-                    ("IBVS dXY", f"{t.xy_err_mm:.2f} mm"),
-                    ("IBVS dYaw", f"{t.yaw_err_deg:.1f} deg"),
-                    ("Anisotropy", f"{t.anisotropy:.2f}"),
-                    ("Servo Step", str(t.servo_iter)),
-                    ("GT Error (display)", f"{t.true_loc_err_mm:.2f} mm"),
+                    ("Target", t.target_name or "-", "Servo Step", str(t.servo_iter)),
+                    ("IBVS dXY", f"{t.xy_err_mm:.2f} mm", "IBVS dYaw", f"{t.yaw_err_deg:.1f} deg"),
+                    ("Anisotropy", f"{t.anisotropy:.2f}", "GT Error", f"{t.true_loc_err_mm:.2f} mm"),
                 )
-                for label, val in rows:
+                for l1, v1, l2, v2 in rows:
                     imgui.TableNextRow()
                     imgui.TableNextColumn()
-                    imgui.TextUnformatted(label)
+                    imgui.TextUnformatted(l1)
                     imgui.TableNextColumn()
-                    imgui.TextUnformatted(val)
+                    imgui.TextUnformatted(v1)
+                    imgui.TableNextColumn()
+                    imgui.TextUnformatted(l2)
+                    imgui.TableNextColumn()
+                    imgui.TextUnformatted(v2)
             finally:
                 imgui.EndTable()
 
     def build_convergence_chart_gui(self) -> None:
-        imgui.TextUnformatted("IBVS Error Convergence (cyan: XY mm, magenta: Yaw deg)")
-        w, h = 288.0, 72.0
+        imgui.TextUnformatted("IBVS Convergence (cyan: XY mm, magenta: Yaw)")
+        w, h = 264.0, 56.0
         origin = imgui.GetCursorScreenPos()
         imgui.Dummy(imgui.Vec2(w, h))
         dl = imgui.GetWindowDrawList()
@@ -248,7 +260,9 @@ class ViewerPlugin(plugin.ViewerPlugin):
         if not self.window_open:
             return
         expanded, self.window_open = imgui.Begin(
-            "SO-101 Visual Servoing Lab###SO101VisLabWindow", self.window_open
+            "SO-101 Visual Servoing Lab###SO101VisLabWindow",
+            self.window_open,
+            int(imgui.WindowFlags.AlwaysAutoResize),
         )
         try:
             if not expanded:

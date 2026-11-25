@@ -157,3 +157,35 @@ def test_post_model_preserves_controller_cmd_when_not_randomized():
         [float(data.actuator(a).ctrl[0]) for a in meta.arm_actuator_names]
     )
     assert np.allclose(ctrl_out, q_custom, atol=1e-6)
+
+
+def test_default_overhead_cam_and_instant_switch_preview():
+    plug, handle = _bind_plugin()
+    assert plug.active_cam == "overhead_cam"
+
+    plug.on_load_model(mj_messages.LoadModelEvent(path=""))
+    model, data = handle.model, handle.data
+    assert model is not None and data is not None
+    plug.on_post_model(mj_messages.PostModelEvent(model=model, data=data, path=""))
+
+    # First post-step immediately emits overhead_cam preview without waiting 40 steps
+    plug.on_post_step(mj_messages.PostStepEvent(model=model, data=data))
+    tels = [
+        m
+        for m in handle.sent_to_viewer
+        if isinstance(m, user_messages.VisionTelemetrySnapshot)
+    ]
+    assert len(tels) == 1
+    assert tels[-1].active_cam == "overhead_cam"
+
+    # Switching camera triggers preview on the very next step (step 2 % 40 != 0)
+    plug.on_scene_config(user_messages.SceneConfigSnapshot(active_cam="wrist_cam"))
+    plug.on_post_step(mj_messages.PostStepEvent(model=model, data=data))
+    tels = [
+        m
+        for m in handle.sent_to_viewer
+        if isinstance(m, user_messages.VisionTelemetrySnapshot)
+    ]
+    assert len(tels) == 2
+    assert tels[-1].active_cam == "wrist_cam"
+    assert plug.on_exit(mj_messages.ExitEvent()) is False

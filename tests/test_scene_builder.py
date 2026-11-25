@@ -66,3 +66,25 @@ def test_spawn_poses_and_wrist_cam_hover_geometry():
     hover = Ibvs.principal_ray_hover_distance(t_ec, meta.approach_axis_ee)
     assert 0.045 <= hover["hover_distance_m"] <= 0.075
     assert hover["ray_axis_gap_m"] < 0.008
+
+
+def test_overhead_cam_orientation_skybox_and_non_clipped_table():
+    spec, _ = sb.build_scene_spec(seed=0)
+    m = spec.compile()
+    d = mujoco.MjData(m)
+    mujoco.mj_forward(m, d)
+
+    assert m.texture("skybox_tex").id >= 0
+
+    cam_xmat = d.cam_xmat[m.camera("overhead_cam").id].reshape(3, 3)
+    assert np.allclose(cam_xmat[:, 0], [0.0, 1.0, 0.0], atol=1e-6)
+    assert np.allclose(cam_xmat[:, 1], [-1.0, 0.0, 0.0], atol=1e-6)
+    assert np.allclose(cam_xmat[:, 2], [0.0, 0.0, 1.0], atol=1e-6)
+
+    with mujoco.Renderer(m, height=240, width=320) as r:
+        r.update_scene(d, camera="overhead_cam")
+        rgb = r.render().astype(np.float32)
+
+    luma = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    assert float(np.percentile(luma, 50)) < 230.0
+    assert float(np.std(luma)) > 3.0

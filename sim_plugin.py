@@ -27,7 +27,7 @@ class SimPlugin(plugin.SimPlugin):
     bar_scale: float = 1.0
     cyl_scale: float = 1.0
     enable_barrier: bool = False
-    active_cam: str = "wrist_cam"
+    active_cam: str = "overhead_cam"
     randomize_requested: bool = True
 
     spec: mujoco.MjSpec | None = None
@@ -36,6 +36,7 @@ class SimPlugin(plugin.SimPlugin):
     _step_count: int = 0
     _pending_nudge: bool = False
     _nudge_seq: int = 0
+    _force_preview: bool = True
     _renderers: dict[str, mujoco.Renderer] | None = None
 
     def _close_renderers(self) -> None:
@@ -117,6 +118,7 @@ class SimPlugin(plugin.SimPlugin):
             cyl_scale=self.cyl_scale,
         )
         self._step_count = 0
+        self._force_preview = True
         if self.randomize_requested:
             self.randomize_requested = False
             self._apply_initial_poses(event.model, event.data)
@@ -150,11 +152,14 @@ class SimPlugin(plugin.SimPlugin):
         self.bar_scale = float(snapshot.bar_scale)
         self.cyl_scale = float(snapshot.cyl_scale)
         self.enable_barrier = bool(snapshot.enable_barrier)
-        self.active_cam = (
+        new_cam = (
             snapshot.active_cam
             if snapshot.active_cam in ("wrist_cam", "overhead_cam")
-            else "wrist_cam"
+            else "overhead_cam"
         )
+        if new_cam != self.active_cam:
+            self._force_preview = True
+        self.active_cam = new_cam
         if self.controller is not None:
             self.controller.update_scene_flags(
                 enable_barrier=self.enable_barrier,
@@ -245,8 +250,10 @@ class SimPlugin(plugin.SimPlugin):
         self._step_count += 1
         if self.meta is None or self.controller is None:
             return
-        if self._step_count % 40 != 0:
+        run_vision_tick = self._step_count % 40 == 0
+        if not run_vision_tick and not self._force_preview:
             return
+        self._force_preview = False
 
         model, data = event.model, event.data
         q_meas = data.qpos[list(self.meta.arm_qpos_indices)].copy()
@@ -254,20 +261,21 @@ class SimPlugin(plugin.SimPlugin):
             self.meta, float(data.joint(self.meta.gripper_joint_name).qpos[0])
         )
 
-        cam_req = self.controller.needs_camera_frame()
         rendered: dict[str, np.ndarray] = {}
-        if cam_req == self.meta.overhead_cam_name:
-            r_oh = self._get_renderer(model, "oh_ctrl", 640, 480)
-            r_oh.update_scene(data, camera=self.meta.overhead_cam_name)
-            rgb_oh = r_oh.render().copy()
-            rendered[cam_req] = rgb_oh
-            self.controller.step_vision(cam_req, rgb_oh, q_meas, g_meas)
-        elif cam_req == self.meta.wrist_cam_name:
-            r_wr = self._get_renderer(model, "wr_ctrl", 320, 240)
-            r_wr.update_scene(data, camera=self.meta.wrist_cam_name)
-            rgb_wr = r_wr.render().copy()
-            rendered[cam_req] = rgb_wr
-            self.controller.step_vision(cam_req, rgb_wr, q_meas, g_meas)
+        if run_vision_tick:
+            cam_req = self.controller.needs_camera_frame()
+            if cam_req == self.meta.overhead_cam_name:
+                r_oh = self._get_renderer(model, "oh_ctrl", 640, 480)
+                r_oh.update_scene(data, camera=self.meta.overhead_cam_name)
+                rgb_oh = r_oh.render().copy()
+                rendered[cam_req] = rgb_oh
+                self.controller.step_vision(cam_req, rgb_oh, q_meas, g_meas)
+            elif cam_req == self.meta.wrist_cam_name:
+                r_wr = self._get_renderer(model, "wr_ctrl", 320, 240)
+                r_wr.update_scene(data, camera=self.meta.wrist_cam_name)
+                rgb_wr = r_wr.render().copy()
+                rendered[cam_req] = rgb_wr
+                self.controller.step_vision(cam_req, rgb_wr, q_meas, g_meas)
 
         # Render UI preview camera (320x240) and overlay
         preview_cam = self.active_cam

@@ -13,7 +13,7 @@ class SceneConfigSnapshot(messages.Snapshot):
     bar_scale: float = 1.0
     cyl_scale: float = 1.0
     enable_barrier: bool = False
-    active_cam: str = "wrist_cam"
+    active_cam: str = "overhead_cam"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -42,7 +42,7 @@ class VisionTelemetrySnapshot(messages.Snapshot):
 
     fsm_state: str = "IDLE"
     target_name: str = ""
-    active_cam: str = "wrist_cam"
+    active_cam: str = "overhead_cam"
     xy_err_mm: float = 0.0
     yaw_err_deg: float = 0.0
     anisotropy: float = 1.0

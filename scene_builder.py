@@ -149,19 +149,28 @@ def build_scene_spec(
     spec.visual.global_.offheight = 480
     spec.visual.global_.azimuth = 140.0
     spec.visual.global_.elevation = -30.0
-    spec.visual.headlight.diffuse = [0.65, 0.65, 0.65]
-    spec.visual.headlight.ambient = [0.35, 0.35, 0.35]
+    spec.visual.headlight.diffuse = [0.32, 0.32, 0.32]
+    spec.visual.headlight.ambient = [0.20, 0.20, 0.20]
     spec.visual.headlight.specular = [0.05, 0.05, 0.05]
 
     spec.default.geom.solref = [0.005, 1.0]
     spec.default.geom.friction = [0.8, 0.005, 0.005]
 
     spec.add_texture(
+        name="skybox_tex",
+        type=mujoco.mjtTexture.mjTEXTURE_SKYBOX,
+        builtin=mujoco.mjtBuiltin.mjBUILTIN_GRADIENT,
+        rgb1=[0.30, 0.32, 0.35],
+        rgb2=[0.12, 0.13, 0.15],
+        width=256,
+        height=256,
+    )
+    spec.add_texture(
         name="table_tex",
         type=mujoco.mjtTexture.mjTEXTURE_2D,
         builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER,
-        rgb1=[0.78, 0.79, 0.81],
-        rgb2=[0.73, 0.74, 0.76],
+        rgb1=[0.66, 0.68, 0.71],
+        rgb2=[0.57, 0.59, 0.62],
         width=256,
         height=256,
     )
@@ -176,6 +185,9 @@ def build_scene_spec(
         pos=[0.20, 0.0, 1.5],
         dir=[0.0, 0.0, -1.0],
         type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL,
+        diffuse=[0.45, 0.45, 0.45],
+        ambient=[0.05, 0.05, 0.05],
+        specular=[0.05, 0.05, 0.05],
     )
     world.add_geom(
         name="table_floor",
@@ -188,7 +200,7 @@ def build_scene_spec(
     world.add_camera(
         name="overhead_cam",
         pos=[0.20, 0.0, 0.52],
-        xyaxes=[0.0, -1.0, 0.0, 1.0, 0.0, 0.0],
+        xyaxes=[0.0, 1.0, 0.0, -1.0, 0.0, 0.0],
         fovy=50.0,
     )
 

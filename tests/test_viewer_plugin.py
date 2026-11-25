@@ -9,6 +9,7 @@ import viewer_plugin as vp
 
 def test_viewer_plugin_caches_telemetry():
     plug = vp.ViewerPlugin()
+    assert plug.active_cam == "overhead_cam"
     snap = user_messages.VisionTelemetrySnapshot(
         fsm_state="IBVS_ALIGN",
         target_name="target_bar",
@@ -26,6 +27,7 @@ def test_viewer_plugin_caches_telemetry():
     plug.on_telemetry(snap)
     assert plug.telemetry.fsm_state == "IBVS_ALIGN"
     assert plug.telemetry.xy_err_mm == 0.65
+    assert plug.active_cam == "wrist_cam"
 
 
 def test_headless_studiod_smoke(tmp_path):
@@ -39,6 +41,7 @@ def test_headless_studiod_smoke(tmp_path):
             str(studiod),
             f"--workspace_dir={workspace}",
             f"--runtime_dir={tmp_path}",
+            f"--session_file={tmp_path / 'session.json'}",
             "--headless_test_steps=45",
             "--no-scaffold",
         ],
