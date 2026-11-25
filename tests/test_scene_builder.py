@@ -64,5 +64,5 @@ def test_spawn_poses_and_wrist_cam_hover_geometry():
     t_we[:3, 3] = d.site_xpos[m.site(meta.ee_site_name).id]
     t_ec = np.linalg.inv(t_we) @ t_wc
     hover = Ibvs.principal_ray_hover_distance(t_ec, meta.approach_axis_ee)
-    assert 0.08 <= hover["hover_distance_m"] <= 0.15
+    assert 0.045 <= hover["hover_distance_m"] <= 0.075
     assert hover["ray_axis_gap_m"] < 0.008

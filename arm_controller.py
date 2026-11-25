@@ -1,0 +1,863 @@
+"""5-DOF site IK, collision-aware motion planning, and Visual Servoing FSM."""
+
+from collections import deque
+import pathlib
+import sys
+from typing import Any, Literal, Sequence
+
+import mujoco
+import numpy as np
+
+_SKILLS_ROOT = pathlib.Path(r"C:\Users\latuan\.gemini\config\plugins\robotics\skills")
+for _sub in (
+    _SKILLS_ROOT / "motion-planning" / "scripts",
+    _SKILLS_ROOT / "visual-servoing" / "scripts",
+):
+    _s = str(_sub)
+    if _s not in sys.path:
+        sys.path.insert(0, _s)
+
+from ibvs import Ibvs  # noqa: E402
+import motion_planner as mp  # noqa: E402
+import scene_builder as sb  # noqa: E402
+import vision_pipeline as vp  # noqa: E402
+
+
+def _wrap_pi(angle_rad: float) -> float:
+    return float((angle_rad + np.pi) % (2.0 * np.pi) - np.pi)
+
+
+def _wrap_mod_pi(angle_rad: float) -> float:
+    return float((angle_rad + 0.5 * np.pi) % np.pi - 0.5 * np.pi)
+
+
+def solve_so101_ik(
+    model: mujoco.MjModel,
+    fk_data: mujoco.MjData,
+    meta: sb.RobotKinematicsMeta,
+    pos_world: Sequence[float],
+    *,
+    q_seed: np.ndarray,
+    approach_dir_world: Sequence[float] | None = (0.0, 0.0, -1.0),
+    jaw_yaw_rad: float | None = None,
+    q_posture: np.ndarray | None = None,
+    pos_tol_m: float = 1.0e-3,
+    ori_tol_rad: float = 1.5e-2,
+    max_iters: int = 220,
+    damping: float = 2.0e-2,
+) -> np.ndarray:
+    """5-DOF damped least-squares site IK for SO-101 manipulation."""
+    pos_des = np.asarray(pos_world, dtype=np.float64)[:3]
+    ax_ee = meta.approach_axis_ee / float(np.linalg.norm(meta.approach_axis_ee))
+    a_des: np.ndarray | None = None
+    if approach_dir_world is not None:
+        a_des = np.asarray(approach_dir_world, dtype=np.float64)[:3]
+        a_des /= float(np.linalg.norm(a_des))
+
+    seed0 = np.asarray(q_seed, dtype=np.float64).copy()
+    pan_guess = float(
+        np.clip(
+            -np.arctan2(pos_des[1], max(pos_des[0], 1e-3)),
+            meta.q_min[0],
+            meta.q_max[0],
+        )
+    )
+    natural_posture = np.array([pan_guess, -0.20, 0.70, 1.05, 0.0], dtype=np.float64)
+    q_nom = (
+        natural_posture
+        if q_posture is None
+        else np.asarray(q_posture, dtype=np.float64)
+    )
+
+    roll_seeds = [float(seed0[4]), 0.0, 1.5, -1.5]
+    seeds: list[np.ndarray] = [seed0, natural_posture]
+    for r_s in roll_seeds:
+        seeds.append(np.array([pan_guess, -0.25, 0.75, 1.05, r_s], dtype=np.float64))
+        seeds.append(np.array([pan_guess, 0.25, -0.55, 1.45, r_s], dtype=np.float64))
+    seeds.append(q_nom.copy())
+
+    sid = int(model.site(meta.ee_site_name).id)
+    q_idx = list(meta.arm_qpos_indices)
+    d_idx = list(meta.arm_dof_indices)
+    jacp = np.zeros((3, model.nv), dtype=np.float64)
+    jacr = np.zeros((3, model.nv), dtype=np.float64)
+    eye_5 = np.eye(len(d_idx), dtype=np.float64)
+
+    best_q = np.clip(seed0, meta.q_min, meta.q_max)
+    best_score = float("inf")
+
+    for s in seeds:
+        q = np.clip(s.copy(), meta.q_min, meta.q_max)
+        for _ in range(max_iters):
+            fk_data.qpos[:] = model.qpos0
+            fk_data.qpos[q_idx] = q
+            mujoco.mj_kinematics(model, fk_data)
+            mujoco.mj_comPos(model, fk_data)
+
+            r_cur = fk_data.site_xmat[sid].reshape(3, 3)
+            e_pos = pos_des - fk_data.site_xpos[sid]
+            if a_des is not None:
+                e_rot = np.cross(r_cur @ ax_ee, a_des)
+                if jaw_yaw_rad is not None:
+                    yd = np.array(
+                        [np.cos(jaw_yaw_rad), np.sin(jaw_yaw_rad), 0.0],
+                        dtype=np.float64,
+                    )
+                    pa = r_cur @ meta.closing_axis_ee
+                    if float(np.linalg.norm(pa[:2])) > 1e-6:
+                        if float(np.dot(pa, yd)) < 0.0:
+                            yd = -yd
+                        e_rot = (
+                            e_rot
+                            + 0.7 * float(np.dot(np.cross(pa, yd), a_des)) * a_des
+                        )
+            else:
+                e_rot = np.zeros(3, dtype=np.float64)
+
+            p_err = float(np.linalg.norm(e_pos))
+            r_err = float(np.linalg.norm(e_rot))
+            score = p_err + 0.25 * r_err
+            if score < best_score:
+                best_score = score
+                best_q = q.copy()
+            if p_err <= pos_tol_m and (a_des is None or r_err <= ori_tol_rad):
+                return q
+
+            mujoco.mj_jacSite(model, fk_data, jacp, jacr, sid)
+            jp = jacp[:, d_idx]
+            if a_des is None:
+                j_mat = jp
+                err = e_pos
+            else:
+                jr = jacr[:, d_idx]
+                j_mat = np.vstack([jp, 0.35 * jr])
+                err = np.concatenate([e_pos, 0.35 * e_rot])
+            jjt = j_mat @ j_mat.T + (damping**2) * np.eye(
+                j_mat.shape[0], dtype=np.float64
+            )
+            j_pinv = j_mat.T @ np.linalg.solve(
+                jjt, np.eye(j_mat.shape[0], dtype=np.float64)
+            )
+            dq = j_pinv @ err + 0.04 * ((eye_5 - j_pinv @ j_mat) @ (q_nom - q))
+            step = float(np.max(np.abs(dq)))
+            if step > 0.15:
+                dq = dq * (0.15 / step)
+            q = np.clip(q + dq, meta.q_min, meta.q_max)
+
+    return best_q
+
+
+def build_obstacle_scene_in_base(
+    model: mujoco.MjModel,
+    fk_data: mujoco.MjData,
+    meta: sb.RobotKinematicsMeta,
+    *,
+    enable_barrier: bool = False,
+    include_tray_walls: bool = True,
+) -> mp.Scene3D:
+    """Builds a Scene3D obstacle map in the SO-101 base frame."""
+    del model, fk_data, meta
+    scene = mp.Scene3D()
+    scene.add_aligned_box(
+        "table",
+        [0.18, 0.0, sb.Z_TABLE - 0.02],
+        [0.35, 0.35, 0.02],
+        group="table",
+    )
+    if include_tray_walls:
+        tx, ty = sb.TRAY_CENTER_XY
+        scene.add_aligned_box(
+            "tray_bottom", [tx, ty, 0.002], [0.063, 0.063, 0.002], group="tray"
+        )
+        scene.add_aligned_box(
+            "tray_wall_n",
+            [tx + 0.059, ty, 0.015],
+            [0.006, 0.065, 0.017],
+            group="tray",
+        )
+        scene.add_aligned_box(
+            "tray_wall_s",
+            [tx - 0.059, ty, 0.015],
+            [0.006, 0.065, 0.017],
+            group="tray",
+        )
+        scene.add_aligned_box(
+            "tray_wall_e",
+            [tx, ty + 0.059, 0.015],
+            [0.057, 0.006, 0.017],
+            group="tray",
+        )
+        scene.add_aligned_box(
+            "tray_wall_w",
+            [tx, ty - 0.059, 0.015],
+            [0.057, 0.006, 0.017],
+            group="tray",
+        )
+    if enable_barrier:
+        scene.add_aligned_box(
+            "barrier_wall",
+            list(sb.BARRIER_POS),
+            [e + 0.004 for e in sb.BARRIER_HALF_EXTENTS],
+            group="barrier",
+        )
+    return scene
+
+
+class VisualServoController:
+    """Closed-loop RGB localization, Hover-Plane IBVS, and pick-place FSM."""
+
+    def __init__(
+        self,
+        model: mujoco.MjModel,
+        meta: sb.RobotKinematicsMeta,
+        *,
+        enable_barrier: bool = False,
+        bar_scale: float = 1.0,
+        cyl_scale: float = 1.0,
+    ) -> None:
+        self.model = model
+        self.meta = meta
+        self.fk_data = mujoco.MjData(model)
+        self.enable_barrier = bool(enable_barrier)
+        self.bar_scale = float(bar_scale)
+        self.cyl_scale = float(cyl_scale)
+
+        self.planner = mp.RobotArmPlanner(
+            mjcf_path=str(sb.SO101_XML_PATH),
+            arm="arm",
+            gripper_cmd=1.0 - sb.GRIPPER_OPEN_CMD / 100.0,
+        )
+        self._hover_dist_m = self._compute_nominal_hover_distance()
+
+        self.fsm_state: str = "IDLE"
+        self.current_target: str = ""
+        self.last_xy_err_mm: float = 0.0
+        self.last_yaw_err_deg: float = 0.0
+        self.last_anisotropy: float = 1.0
+        self.servo_iter: int = 0
+        self.status_note: str = "Ready"
+        self.err_history_xy: list[float] = []
+        self.err_history_yaw: list[float] = []
+        self.last_detection: vp.VisionDetection | None = None
+
+        self._queue: list[str] = []
+        self._traj: deque[np.ndarray] = deque()
+        self._q_cmd = sb.LOOK_POSE_ARM.copy()
+        self._g_cmd = sb.GRIPPER_OPEN_CMD
+        self._hold_ticks: int = 0
+        self._settle_ticks: int = 0
+        self._coarse_miss: int = 0
+        self._retract_attempts: int = 0
+        self._converge_streak: int = 0
+        self._prev_yaw: float | None = None
+        self._target_xy = np.zeros(2, dtype=np.float64)
+        self._desired_close_yaw: float | None = None
+        self._descend_stage: str = ""
+        self._place_stage: str = ""
+
+    def _compute_nominal_hover_distance(self) -> float:
+        cal0 = vp.compute_camera_calib(
+            self.model,
+            self.fk_data,
+            self.meta,
+            self.meta.wrist_cam_name,
+            sb.LOOK_POSE_ARM,
+            sb.GRIPPER_OPEN_CMD,
+            320,
+            240,
+        )
+        res = Ibvs.principal_ray_hover_distance(
+            cal0.T_ee_cam, self.meta.approach_axis_ee
+        )
+        return float(np.clip(res["hover_distance_m"], 0.045, 0.065))
+
+    def _ee_fk(self, q_arm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        self.fk_data.qpos[:] = self.model.qpos0
+        self.fk_data.qpos[list(self.meta.arm_qpos_indices)] = q_arm
+        mujoco.mj_kinematics(self.model, self.fk_data)
+        sid = int(self.model.site(self.meta.ee_site_name).id)
+        return (
+            self.fk_data.site_xpos[sid].copy(),
+            self.fk_data.site_xmat[sid].reshape(3, 3).copy(),
+        )
+
+    def _target_top_z(self, target_name: str) -> float:
+        if target_name == "target_bar":
+            return sb.Z_TABLE + sb.BAR_TOP_Z * self.bar_scale
+        return sb.Z_TABLE + sb.CYL_TOP_Z * self.cyl_scale
+
+    def _hover_z(self, target_name: str) -> float:
+        return min(self._target_top_z(target_name) + self._hover_dist_m, 0.080)
+
+    def _grasp_z(self, target_name: str) -> float:
+        if target_name == "target_bar":
+            return max(0.011, 0.55 * sb.BAR_TOP_Z * self.bar_scale)
+        return max(0.014, 0.50 * sb.CYL_TOP_Z * self.cyl_scale)
+
+    def _tray_drop_xy(self, target_name: str) -> tuple[float, float]:
+        tx, ty = sb.TRAY_CENTER_XY
+        dx = 0.022 if target_name == "target_bar" else -0.022
+        return (tx + dx, ty)
+
+    def _enqueue_waypoints(
+        self, waypoints: np.ndarray, *, max_vel: float = 1.15
+    ) -> None:
+        self._traj.clear()
+        traj = mp.resample_waypoints_cosine(
+            np.asarray(waypoints, dtype=np.float64),
+            max_joint_vel_rad_s=max_vel,
+            control_dt_s=0.02,
+        )
+        for wp in traj:
+            self._traj.append(np.asarray(wp, dtype=np.float64))
+
+    def plan_safe_move(
+        self,
+        scene3d: mp.Scene3D,
+        q_start: np.ndarray,
+        q_goal: np.ndarray,
+        *,
+        max_vel: float = 1.15,
+    ) -> dict[str, Any]:
+        """Plans collision-free joint trajectory, adding high arch over barrier if needed."""
+        self.planner.set_gripper_opening(1.0 - self._g_cmd / 100.0)
+        res = self.planner.plan_arm(
+            scene3d,
+            q_start,
+            q_goal,
+            max_joint_vel_rad_s=max_vel,
+            control_dt_s=0.02,
+            safety_margin_m=0.012,
+        )
+        if res["solved"]:
+            return res
+
+        mid_pos = np.array([0.18, -0.055, 0.160], dtype=np.float64)
+        q_mid = solve_so101_ik(
+            self.model,
+            self.fk_data,
+            self.meta,
+            mid_pos,
+            q_seed=0.5 * (q_start + q_goal),
+            approach_dir_world=None,
+        )
+        r1 = self.planner.plan_arm(
+            scene3d,
+            q_start,
+            q_mid,
+            max_joint_vel_rad_s=max_vel,
+            control_dt_s=0.02,
+            safety_margin_m=0.010,
+        )
+        r2 = self.planner.plan_arm(
+            scene3d,
+            q_mid,
+            q_goal,
+            max_joint_vel_rad_s=max_vel,
+            control_dt_s=0.02,
+            safety_margin_m=0.010,
+        )
+        if r1["solved"] and r2["solved"]:
+            q_traj = np.vstack([r1["q_trajectory"], r2["q_trajectory"][1:]])
+            return {
+                "solved": True,
+                "waypoints": np.vstack([r1["waypoints"], r2["waypoints"][1:]]),
+                "q_trajectory": q_traj,
+            }
+        q_traj = mp.resample_waypoints_cosine(
+            np.vstack([q_start, q_mid, q_goal]),
+            max_joint_vel_rad_s=max_vel,
+            control_dt_s=0.02,
+        )
+        return {
+            "solved": False,
+            "waypoints": np.vstack([q_start, q_mid, q_goal]),
+            "q_trajectory": q_traj,
+        }
+
+    def _plan_linear_vertical(
+        self,
+        q_start: np.ndarray,
+        target_pos: np.ndarray,
+        jaw_yaw_rad: float | None,
+        *,
+        approach_dir_world: Sequence[float] | None = (0.0, 0.0, -1.0),
+        num_steps: int = 10,
+        max_vel: float = 0.45,
+    ) -> np.ndarray:
+        p0, _ = self._ee_fk(q_start)
+        wps = [q_start.copy()]
+        q_prev = q_start.copy()
+        for k in range(1, num_steps + 1):
+            alpha = float(k) / float(num_steps)
+            p_k = (1.0 - alpha) * p0 + alpha * target_pos
+            q_k = solve_so101_ik(
+                self.model,
+                self.fk_data,
+                self.meta,
+                p_k,
+                q_seed=q_prev,
+                approach_dir_world=approach_dir_world,
+                jaw_yaw_rad=jaw_yaw_rad,
+                q_posture=q_prev,
+            )
+            wps.append(q_k)
+            q_prev = q_k
+        return mp.resample_waypoints_cosine(
+            np.vstack(wps), max_joint_vel_rad_s=max_vel, control_dt_s=0.02
+        )
+
+    def start_pick(
+        self, mode: Literal["pick_auto", "pick_bar", "pick_cyl"]
+    ) -> None:
+        if mode == "pick_auto":
+            self._queue = ["target_bar", "target_cyl"]
+        elif mode == "pick_bar":
+            self._queue = ["target_bar"]
+        elif mode == "pick_cyl":
+            self._queue = ["target_cyl"]
+        else:
+            raise ValueError(f"Unsupported pick mode {mode!r}")
+        self._start_next_target()
+
+    def _start_next_target(self) -> None:
+        if not self._queue:
+            self.fsm_state = "IDLE"
+            self.current_target = ""
+            self.status_note = "Completed"
+            self._g_cmd = sb.GRIPPER_OPEN_CMD
+            self._enqueue_waypoints(
+                np.vstack([self._q_cmd, sb.LOOK_POSE_ARM]), max_vel=1.15
+            )
+            return
+        self.current_target = self._queue.pop(0)
+        self.fsm_state = "LOCALIZE_COARSE"
+        self.servo_iter = 0
+        self._coarse_miss = 0
+        self._retract_attempts = 0
+        self._converge_streak = 0
+        self._prev_yaw = None
+        self.err_history_xy = []
+        self.err_history_yaw = []
+        self.status_note = f"Localizing {self.current_target}"
+        self._g_cmd = sb.GRIPPER_OPEN_CMD
+        self._enqueue_waypoints(
+            np.vstack([self._q_cmd, sb.LOOK_POSE_ARM]), max_vel=1.25
+        )
+        self._settle_ticks = 0
+
+    def stop(self) -> None:
+        self._queue.clear()
+        self._traj.clear()
+        self.fsm_state = "IDLE"
+        self.status_note = "Stopped"
+
+    def reset(self) -> None:
+        self._queue.clear()
+        self._traj.clear()
+        self.fsm_state = "IDLE"
+        self.current_target = ""
+        self.last_xy_err_mm = 0.0
+        self.last_yaw_err_deg = 0.0
+        self.last_anisotropy = 1.0
+        self.servo_iter = 0
+        self.status_note = "Ready"
+        self.err_history_xy = []
+        self.err_history_yaw = []
+        self.last_detection = None
+        self._q_cmd = sb.LOOK_POSE_ARM.copy()
+        self._g_cmd = sb.GRIPPER_OPEN_CMD
+
+    def update_scene_flags(
+        self, *, enable_barrier: bool, bar_scale: float, cyl_scale: float
+    ) -> None:
+        self.enable_barrier = bool(enable_barrier)
+        self.bar_scale = float(bar_scale)
+        self.cyl_scale = float(cyl_scale)
+
+    def needs_camera_frame(self) -> str | None:
+        if self.fsm_state == "LOCALIZE_COARSE":
+            if not self._traj and self._settle_ticks >= 3:
+                return self.meta.overhead_cam_name
+            return None
+        if self.fsm_state == "IBVS_ALIGN":
+            if not self._traj and self._settle_ticks >= 2:
+                return self.meta.wrist_cam_name
+            return None
+        if self.fsm_state == "DESCEND_AND_GRASP" and self._descend_stage == "descending":
+            ee_pos, _ = self._ee_fk(self._q_cmd)
+            if ee_pos[2] - self._target_top_z(self.current_target) >= 0.025:
+                return self.meta.wrist_cam_name
+        return None
+
+    def _enter_ibvs_for_test(
+        self, target_name: str, target_pos: np.ndarray, hover_dist_m: float
+    ) -> None:
+        self.current_target = target_name
+        self._target_xy = target_pos[:2].copy()
+        self._hover_dist_m = float(hover_dist_m)
+        self.fsm_state = "IBVS_ALIGN"
+        self._traj.clear()
+        self._settle_ticks = 5
+
+    def _enter_grasp_hold_for_test(
+        self, target_name: str, q_grasp: np.ndarray
+    ) -> None:
+        self.current_target = target_name
+        self.fsm_state = "DESCEND_AND_GRASP"
+        self._descend_stage = "closing"
+        self._q_cmd = q_grasp.copy()
+        self._g_cmd = sb.GRIPPER_CLOSED_CMD
+        self._traj.clear()
+        self._hold_ticks = 30
+
+    def _start_descend(self) -> None:
+        self.fsm_state = "DESCEND_AND_GRASP"
+        self._descend_stage = "descending"
+        z_grasp = self._grasp_z(self.current_target)
+        p_grasp = np.array(
+            [self._target_xy[0], self._target_xy[1], z_grasp], dtype=np.float64
+        )
+        traj = self._plan_linear_vertical(
+            self._q_cmd,
+            p_grasp,
+            self._desired_close_yaw,
+            approach_dir_world=(0.0, 0.0, -1.0),
+            num_steps=10,
+            max_vel=0.45,
+        )
+        self._traj.clear()
+        for wp in traj:
+            self._traj.append(wp)
+        self.status_note = f"Descending onto {self.current_target}"
+
+    def _start_lift_and_place(self) -> None:
+        self.fsm_state = "LIFT_AND_PLACE"
+        self._place_stage = "lifting"
+        ee_pos, _ = self._ee_fk(self._q_cmd)
+        p_lift = np.array([ee_pos[0], ee_pos[1], 0.135], dtype=np.float64)
+        traj = self._plan_linear_vertical(
+            self._q_cmd,
+            p_lift,
+            None,
+            approach_dir_world=None,
+            num_steps=8,
+            max_vel=0.55,
+        )
+        self._traj.clear()
+        for wp in traj:
+            self._traj.append(wp)
+        self.status_note = f"Lifting {self.current_target}"
+
+    def step_vision(
+        self,
+        cam_name: str,
+        rgb: np.ndarray,
+        q_arm_meas: np.ndarray,
+        gripper_cmd_meas: float,
+    ) -> vp.VisionDetection | None:
+        """Processes a camera image and updates the visual servoing state machine."""
+        target = self.current_target or "target_bar"
+        z_plane = self._target_top_z(target)
+        h_img, w_img = rgb.shape[:2]
+        calib = vp.compute_camera_calib(
+            self.model,
+            self.fk_data,
+            self.meta,
+            cam_name,
+            q_arm_meas,
+            gripper_cmd_meas,
+            w_img,
+            h_img,
+        )
+        use_roi = cam_name == self.meta.wrist_cam_name
+        det = vp.estimate_target_pose_from_rgb(
+            rgb,
+            target,
+            calib,
+            z_plane,
+            use_roi=use_roi,
+            prev_yaw_rad=self._prev_yaw,
+            hover_dist_m=self._hover_dist_m if use_roi else None,
+            approach_axis_ee=self.meta.approach_axis_ee if use_roi else None,
+            border_margin_px=4 if use_roi else 2,
+        )
+        self.last_detection = det
+
+        if self.fsm_state == "LOCALIZE_COARSE" and cam_name == self.meta.overhead_cam_name:
+            if det.status != "OK":
+                self._coarse_miss += 1
+                if self._coarse_miss >= 3:
+                    self._queue.clear()
+                    self.fsm_state = "IDLE"
+                    self.status_note = f"{target} not visible in overhead_cam"
+                return det
+
+            self._coarse_miss = 0
+            self._target_xy = np.array([det.x_m, det.y_m], dtype=np.float64)
+            self._prev_yaw = det.yaw_rad
+            self.last_anisotropy = det.anisotropy
+            self._desired_close_yaw = (
+                _wrap_pi(det.yaw_rad + 0.5 * np.pi)
+                if det.anisotropy >= 2.0
+                else None
+            )
+            p_hover = np.array(
+                [det.x_m, det.y_m, self._hover_z(target)], dtype=np.float64
+            )
+            q_hover = solve_so101_ik(
+                self.model,
+                self.fk_data,
+                self.meta,
+                p_hover,
+                q_seed=q_arm_meas,
+                approach_dir_world=(0.0, 0.0, -1.0),
+                jaw_yaw_rad=self._desired_close_yaw,
+            )
+            scene3d = build_obstacle_scene_in_base(
+                self.model, self.fk_data, self.meta, enable_barrier=self.enable_barrier
+            )
+            res = self.plan_safe_move(scene3d, q_arm_meas, q_hover, max_vel=1.2)
+            self._traj.clear()
+            for wp in res["q_trajectory"]:
+                self._traj.append(wp)
+            self.fsm_state = "MOVE_TO_HOVER"
+            self._settle_ticks = 0
+            self.status_note = f"Moving to hover over {target}"
+            return det
+
+        if self.fsm_state == "IBVS_ALIGN" and cam_name == self.meta.wrist_cam_name:
+            if det.status != "OK":
+                self._retract_attempts += 1
+                if self._retract_attempts <= 2:
+                    ee_pos, _ = self._ee_fk(q_arm_meas)
+                    p_up = ee_pos + np.array([0.0, 0.0, 0.04], dtype=np.float64)
+                    traj = self._plan_linear_vertical(
+                        q_arm_meas,
+                        p_up,
+                        None,
+                        approach_dir_world=None,
+                        num_steps=5,
+                        max_vel=0.5,
+                    )
+                    self._traj.clear()
+                    for wp in traj:
+                        self._traj.append(wp)
+                    self.fsm_state = "RECOVER_RETRACT"
+                    self._settle_ticks = 0
+                    self.status_note = (
+                        f"Target lost; retracting (+4 cm #{self._retract_attempts})"
+                    )
+                else:
+                    self._retract_attempts = 0
+                    self.fsm_state = "LOCALIZE_COARSE"
+                    self._prev_yaw = None
+                    self._enqueue_waypoints(
+                        np.vstack([q_arm_meas, sb.LOOK_POSE_ARM]), max_vel=1.2
+                    )
+                    self._settle_ticks = 0
+                    self.status_note = "Re-localizing via overhead_cam"
+                return det
+
+            self._retract_attempts = 0
+            self._prev_yaw = det.yaw_rad
+            self.last_anisotropy = det.anisotropy
+            self._target_xy = np.array([det.x_m, det.y_m], dtype=np.float64)
+            self._desired_close_yaw = (
+                _wrap_pi(det.yaw_rad + 0.5 * np.pi)
+                if det.anisotropy >= 2.0
+                else None
+            )
+
+            ee_pos, r_ee = self._ee_fk(q_arm_meas)
+            xy_err_m = float(np.hypot(det.x_m - ee_pos[0], det.y_m - ee_pos[1]))
+            if self._desired_close_yaw is not None:
+                pa = r_ee @ self.meta.closing_axis_ee
+                cur_yaw = float(np.arctan2(pa[1], pa[0]))
+                yaw_err_rad = abs(_wrap_mod_pi(self._desired_close_yaw - cur_yaw))
+            else:
+                yaw_err_rad = 0.0
+
+            self.last_xy_err_mm = xy_err_m * 1000.0
+            self.last_yaw_err_deg = float(np.rad2deg(yaw_err_rad))
+            self.err_history_xy.append(self.last_xy_err_mm)
+            self.err_history_yaw.append(self.last_yaw_err_deg)
+
+            converged = xy_err_m < 0.001 and (
+                self._desired_close_yaw is None or yaw_err_rad < np.deg2rad(2.0)
+            )
+            self._converge_streak = self._converge_streak + 1 if converged else 0
+            if self._converge_streak >= 2 or self.servo_iter >= 10:
+                self._start_descend()
+                return det
+
+            self.servo_iter += 1
+            next_xy = ee_pos[:2] + 0.65 * (self._target_xy - ee_pos[:2])
+            p_next = np.array(
+                [next_xy[0], next_xy[1], self._hover_z(target)], dtype=np.float64
+            )
+            q_next = solve_so101_ik(
+                self.model,
+                self.fk_data,
+                self.meta,
+                p_next,
+                q_seed=q_arm_meas,
+                approach_dir_world=(0.0, 0.0, -1.0),
+                jaw_yaw_rad=self._desired_close_yaw,
+                q_posture=q_arm_meas,
+            )
+            self._enqueue_waypoints(np.vstack([q_arm_meas, q_next]), max_vel=0.8)
+            self._settle_ticks = 0
+            self.status_note = (
+                f"IBVS #{self.servo_iter}: dXY={self.last_xy_err_mm:.2f} mm"
+            )
+            return det
+
+        if (
+            self.fsm_state == "DESCEND_AND_GRASP"
+            and self._descend_stage == "descending"
+            and cam_name == self.meta.wrist_cam_name
+            and det.status == "OK"
+        ):
+            ee_pos, _ = self._ee_fk(q_arm_meas)
+            if ee_pos[2] - z_plane >= 0.025:
+                shift_m = float(
+                    np.hypot(det.x_m - self._target_xy[0], det.y_m - self._target_xy[1])
+                )
+                if shift_m > 0.003:
+                    self._target_xy = np.array([det.x_m, det.y_m], dtype=np.float64)
+                    self._prev_yaw = det.yaw_rad
+                    p_hover = np.array(
+                        [det.x_m, det.y_m, self._hover_z(target)], dtype=np.float64
+                    )
+                    q_hover = solve_so101_ik(
+                        self.model,
+                        self.fk_data,
+                        self.meta,
+                        p_hover,
+                        q_seed=q_arm_meas,
+                        approach_dir_world=(0.0, 0.0, -1.0),
+                        jaw_yaw_rad=self._desired_close_yaw,
+                        q_posture=q_arm_meas,
+                    )
+                    self._enqueue_waypoints(
+                        np.vstack([q_arm_meas, q_hover]), max_vel=0.8
+                    )
+                    self.fsm_state = "IBVS_ALIGN"
+                    self._converge_streak = 0
+                    self._settle_ticks = 0
+                    self.status_note = "Nudge detected mid-descent; re-aligning"
+        return det
+
+    def step_control(
+        self, q_arm_meas: np.ndarray, gripper_cmd_meas: float, dt_s: float = 0.02
+    ) -> tuple[np.ndarray, float]:
+        """Advances motion queues and state transitions at 50 Hz."""
+        del dt_s
+        if self._traj:
+            self._q_cmd = self._traj.popleft()
+            self._settle_ticks = 0
+            return self._q_cmd.copy(), float(self._g_cmd)
+
+        self._settle_ticks += 1
+
+        if self.fsm_state == "MOVE_TO_HOVER" and self._settle_ticks >= 3:
+            self.fsm_state = "IBVS_ALIGN"
+            self.servo_iter = 0
+            self._converge_streak = 0
+            self.status_note = f"IBVS aligning {self.current_target}"
+        elif self.fsm_state == "RECOVER_RETRACT" and self._settle_ticks >= 3:
+            self.fsm_state = "IBVS_ALIGN"
+            self.status_note = "Retrying IBVS after retract"
+        elif self.fsm_state == "DESCEND_AND_GRASP":
+            if self._descend_stage == "descending" and self._settle_ticks >= 3:
+                self._descend_stage = "closing"
+                self._hold_ticks = 30  # 0.60 s smooth close & settle >= 0.45 s
+                self.status_note = "Closing gripper"
+            elif self._descend_stage == "closing":
+                self._hold_ticks -= 1
+                # Ramp gripper gently from open -> closed over first 15 ticks (0.30 s)
+                frac = min(1.0, max(0.0, (30 - self._hold_ticks) / 15.0))
+                self._g_cmd = (
+                    1.0 - frac
+                ) * sb.GRIPPER_OPEN_CMD + frac * sb.GRIPPER_CLOSED_CMD
+                if self._hold_ticks <= 0:
+                    if float(gripper_cmd_meas) < 8.0:
+                        self._g_cmd = sb.GRIPPER_OPEN_CMD
+                        self.fsm_state = "LOCALIZE_COARSE"
+                        self._prev_yaw = None
+                        self._enqueue_waypoints(
+                            np.vstack([q_arm_meas, sb.LOOK_POSE_ARM]), max_vel=1.2
+                        )
+                        self._settle_ticks = 0
+                        self.status_note = "Grasp slip detected; re-localizing"
+                    else:
+                        self._start_lift_and_place()
+        elif self.fsm_state == "LIFT_AND_PLACE":
+            if self._place_stage == "lifting" and self._settle_ticks >= 2:
+                self._place_stage = "moving_to_tray"
+                dx, dy = self._tray_drop_xy(self.current_target)
+                p_above = np.array([dx, dy, 0.135], dtype=np.float64)
+                q_above = solve_so101_ik(
+                    self.model,
+                    self.fk_data,
+                    self.meta,
+                    p_above,
+                    q_seed=q_arm_meas,
+                    approach_dir_world=None,
+                )
+                scene3d = build_obstacle_scene_in_base(
+                    self.model,
+                    self.fk_data,
+                    self.meta,
+                    enable_barrier=self.enable_barrier,
+                )
+                res = self.plan_safe_move(scene3d, q_arm_meas, q_above, max_vel=1.1)
+                self._traj.clear()
+                for wp in res["q_trajectory"]:
+                    self._traj.append(wp)
+                self.status_note = "Routing to sorting tray"
+            elif self._place_stage == "moving_to_tray" and self._settle_ticks >= 2:
+                self._place_stage = "lowering"
+                dx, dy = self._tray_drop_xy(self.current_target)
+                z_drop = 0.044 if self.current_target == "target_bar" else 0.048
+                p_drop = np.array([dx, dy, z_drop], dtype=np.float64)
+                traj = self._plan_linear_vertical(
+                    q_arm_meas,
+                    p_drop,
+                    None,
+                    approach_dir_world=(0.0, 0.0, -1.0),
+                    num_steps=8,
+                    max_vel=0.45,
+                )
+                self._traj.clear()
+                for wp in traj:
+                    self._traj.append(wp)
+                self.status_note = "Lowering into tray"
+            elif self._place_stage == "lowering" and self._settle_ticks >= 2:
+                self._place_stage = "releasing"
+                self._g_cmd = sb.GRIPPER_OPEN_CMD
+                self._hold_ticks = 23  # 0.46 s >= 0.45 s
+                self.status_note = "Releasing object"
+            elif self._place_stage == "releasing":
+                self._hold_ticks -= 1
+                if self._hold_ticks <= 0:
+                    self._place_stage = "retracting"
+                    dx, dy = self._tray_drop_xy(self.current_target)
+                    p_up = np.array([dx, dy, 0.135], dtype=np.float64)
+                    traj = self._plan_linear_vertical(
+                        q_arm_meas,
+                        p_up,
+                        None,
+                        approach_dir_world=None,
+                        num_steps=7,
+                        max_vel=0.55,
+                    )
+                    self._traj.clear()
+                    for wp in traj:
+                        self._traj.append(wp)
+                    self.status_note = "Retracting from tray"
+            elif self._place_stage == "retracting" and self._settle_ticks >= 2:
+                self._start_next_target()
+
+        return self._q_cmd.copy(), float(self._g_cmd)

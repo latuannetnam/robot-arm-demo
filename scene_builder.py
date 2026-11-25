@@ -19,7 +19,7 @@ Z_TABLE = 0.0
 BAR_TOP_Z = 0.020
 CYL_TOP_Z = 0.030
 GRIPPER_OPEN_CMD = 85.0
-GRIPPER_CLOSED_CMD = 12.0
+GRIPPER_CLOSED_CMD = 2.0
 BARRIER_POS = (0.18, -0.055, 0.035)
 BARRIER_HALF_EXTENTS = (0.065, 0.005, 0.035)
 ARM_JOINT_BASE_NAMES = (
@@ -116,7 +116,7 @@ def _configure_wrist_cam_pose(
     r_cm = d_tmp.body("camera_mount").xmat.reshape(3, 3).copy()
 
     p_cam_w = p_ee + r_ee @ np.array([-0.045, 0.055, -0.015], dtype=np.float64)
-    p_tgt_w = p_ee + r_ee @ np.array([0.110, 0.0, 0.0], dtype=np.float64)
+    p_tgt_w = p_ee + r_ee @ np.array([0.050, 0.0, 0.0], dtype=np.float64)
 
     z_cam_w = p_cam_w - p_tgt_w
     z_cam_w /= float(np.linalg.norm(z_cam_w))
