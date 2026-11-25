@@ -60,23 +60,29 @@ def sample_spawn_poses(
     """Samples non-overlapping tabletop poses within SO-101 reach."""
     rng = np.random.default_rng(int(seed))
     pts: list[np.ndarray] = []
+    pair_tries = 0
     for _ in range(500):
         cand = np.array(
-            [rng.uniform(0.16, 0.25), rng.uniform(0.00, 0.11)],
+            [rng.uniform(0.16, 0.25), rng.uniform(0.020, 0.11)],
             dtype=np.float64,
         )
         r = float(np.hypot(cand[0], cand[1]))
         if not (0.16 <= r <= 0.26):
             continue
-        if any(float(np.linalg.norm(cand - p)) < 0.065 for p in pts):
-            continue
+        if len(pts) == 1:
+            pair_tries += 1
+            if float(np.linalg.norm(cand - pts[0])) < 0.075:
+                if pair_tries >= 40:
+                    pts.clear()
+                    pair_tries = 0
+                continue
         pts.append(cand)
         if len(pts) == 2:
             break
     if len(pts) < 2:
         pts = [
-            np.array([0.19, 0.02], dtype=np.float64),
-            np.array([0.21, 0.10], dtype=np.float64),
+            np.array([0.19, 0.025], dtype=np.float64),
+            np.array([0.21, 0.105], dtype=np.float64),
         ]
 
     yaw_bar = float(rng.uniform(-np.pi, np.pi))

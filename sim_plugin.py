@@ -211,7 +211,7 @@ class SimPlugin(plugin.SimPlugin):
             dist = float(rng.uniform(0.022, 0.036))
             cand = cur_xy + dist * np.array([np.cos(ang), np.sin(ang)])
             cand[0] = float(np.clip(cand[0], 0.16, 0.25))
-            cand[1] = float(np.clip(cand[1], 0.00, 0.11))
+            cand[1] = float(np.clip(cand[1], 0.020, 0.11))
             if float(np.linalg.norm(cand - cur_xy)) >= 0.018:
                 data.joint(jname).qpos[:2] = cand
                 break

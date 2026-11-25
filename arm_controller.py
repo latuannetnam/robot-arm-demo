@@ -154,6 +154,7 @@ def build_obstacle_scene_in_base(
     *,
     enable_barrier: bool = False,
     include_tray_walls: bool = True,
+    held_clearance_z: float = 0.0,
 ) -> mp.Scene3D:
     """Builds a Scene3D obstacle map in the SO-101 base frame."""
     del model, fk_data, meta
@@ -194,10 +195,13 @@ def build_obstacle_scene_in_base(
             group="tray",
         )
     if enable_barrier:
+        bx, by, bz = sb.BARRIER_POS
+        hx, hy, hz = sb.BARRIER_HALF_EXTENTS
+        extra_z = max(0.0, float(held_clearance_z))
         scene.add_aligned_box(
             "barrier_wall",
-            list(sb.BARRIER_POS),
-            [e + 0.004 for e in sb.BARRIER_HALF_EXTENTS],
+            [bx, by, bz + 0.5 * extra_z],
+            [hx + 0.004, hy + 0.004, hz + 0.004 + 0.5 * extra_z],
             group="barrier",
         )
     return scene
@@ -296,8 +300,9 @@ class VisualServoController:
 
     def _tray_drop_xy(self, target_name: str) -> tuple[float, float]:
         tx, ty = sb.TRAY_CENTER_XY
-        dx = 0.022 if target_name == "target_bar" else -0.022
-        return (tx + dx, ty)
+        if target_name == "target_bar":
+            return (tx + 0.020, ty - 0.015)
+        return (tx - 0.024, ty + 0.012)
 
     def _enqueue_waypoints(
         self, waypoints: np.ndarray, *, max_vel: float = 1.15
@@ -629,7 +634,7 @@ class VisualServoController:
             self._desired_close_yaw = (
                 _wrap_pi(det.yaw_rad + 0.5 * np.pi)
                 if det.anisotropy >= 2.0
-                else None
+                else (0.0 if self.enable_barrier else None)
             )
             p_hover = np.array(
                 [det.x_m, det.y_m, self._hover_z(target)], dtype=np.float64
@@ -700,7 +705,7 @@ class VisualServoController:
             self._desired_close_yaw = (
                 _wrap_pi(det.yaw_rad + 0.5 * np.pi)
                 if det.anisotropy >= 2.0
-                else None
+                else (0.0 if self.enable_barrier else None)
             )
 
             ee_pos, r_ee = self._ee_fk(q_arm_meas)
@@ -840,6 +845,14 @@ class VisualServoController:
                         self._start_lift_and_place()
         elif self.fsm_state == "LIFT_AND_PLACE":
             if self._place_stage == "lifting" and self._settle_ticks >= 2:
+                if float(gripper_cmd_meas) < 8.0:
+                    self._g_cmd = sb.GRIPPER_OPEN_CMD
+                    self._prev_yaw = None
+                    if self._plan_return_to_look(q_arm_meas):
+                        self.fsm_state = "LOCALIZE_COARSE"
+                        self._settle_ticks = 0
+                        self.status_note = "Grasp lost during lift; re-localizing"
+                    return self._q_cmd.copy(), float(self._g_cmd)
                 self._place_stage = "moving_to_tray"
                 dx, dy = self._tray_drop_xy(self.current_target)
                 p_above = np.array([dx, dy, 0.135], dtype=np.float64)
@@ -850,12 +863,14 @@ class VisualServoController:
                     p_above,
                     q_seed=q_arm_meas,
                     approach_dir_world=None,
+                    q_posture=q_arm_meas,
                 )
                 scene3d = build_obstacle_scene_in_base(
                     self.model,
                     self.fk_data,
                     self.meta,
                     enable_barrier=self.enable_barrier,
+                    held_clearance_z=0.025,
                 )
                 res = self.plan_safe_move(scene3d, q_arm_meas, q_above, max_vel=1.1)
                 if not res["solved"]:
@@ -871,13 +886,13 @@ class VisualServoController:
             elif self._place_stage == "moving_to_tray" and self._settle_ticks >= 2:
                 self._place_stage = "lowering"
                 dx, dy = self._tray_drop_xy(self.current_target)
-                z_drop = 0.044 if self.current_target == "target_bar" else 0.048
+                z_drop = 0.004 + self._grasp_z(self.current_target) + 0.014
                 p_drop = np.array([dx, dy, z_drop], dtype=np.float64)
                 traj = self._plan_linear_vertical(
                     q_arm_meas,
                     p_drop,
                     None,
-                    approach_dir_world=(0.0, 0.0, -1.0),
+                    approach_dir_world=None,
                     num_steps=8,
                     max_vel=0.45,
                 )

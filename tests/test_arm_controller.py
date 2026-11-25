@@ -297,3 +297,87 @@ def test_plan_safe_move_fails_closed_to_idle_when_unsolved(monkeypatch):
     )
     assert ctrl.fsm_state == "IDLE"
     assert len(ctrl._traj) == 0
+
+
+def test_auto_pick_with_barrier_places_both_bar_and_cyl_inside_tray():
+    spec, _ = sb.build_scene_spec(seed=0, enable_barrier=True)
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    meta = sb.inspect_so101_meta(model)
+
+    data.qpos[list(meta.arm_qpos_indices)] = sb.LOOK_POSE_ARM
+    grip_ctrl = sb.gripper_cmd_to_ctrl(meta, sb.GRIPPER_OPEN_CMD)
+    data.joint(meta.gripper_joint_name).qpos = grip_ctrl
+    for i, aname in enumerate(meta.arm_actuator_names):
+        data.actuator(aname).ctrl = sb.LOOK_POSE_ARM[i]
+    data.actuator(meta.gripper_actuator_name).ctrl = grip_ctrl
+    mujoco.mj_forward(model, data)
+
+    ctrl = ac.VisualServoController(model, meta, enable_barrier=True)
+    ctrl.start_pick("pick_auto")
+
+    saw_cyl_lowering = False
+    cyl_lowering_traj_len = 0
+    max_cyl_ee_xy_during_lower = 0.0
+
+    with (
+        mujoco.Renderer(model, height=480, width=640) as r_oh,
+        mujoco.Renderer(model, height=240, width=320) as r_wr,
+    ):
+        for step in range(20000):
+            q_meas = data.qpos[list(meta.arm_qpos_indices)].copy()
+            g_meas = sb.gripper_qpos_to_cmd(
+                meta, float(data.joint(meta.gripper_joint_name).qpos[0])
+            )
+            if step % 40 == 0:
+                cam_req = ctrl.needs_camera_frame()
+                if cam_req == meta.overhead_cam_name:
+                    r_oh.update_scene(data, camera=meta.overhead_cam_name)
+                    ctrl.step_vision(
+                        cam_req, r_oh.render().copy(), q_meas, g_meas
+                    )
+                elif cam_req == meta.wrist_cam_name:
+                    r_wr.update_scene(data, camera=meta.wrist_cam_name)
+                    ctrl.step_vision(
+                        cam_req, r_wr.render().copy(), q_meas, g_meas
+                    )
+
+            if step % 10 == 0:
+                prev_stage = ctrl._place_stage
+                q_cmd, g_cmd = ctrl.step_control(q_meas, g_meas, dt_s=0.02)
+                if (
+                    ctrl.current_target == "target_cyl"
+                    and ctrl.fsm_state == "LIFT_AND_PLACE"
+                    and ctrl._place_stage == "lowering"
+                ):
+                    if prev_stage != "lowering":
+                        saw_cyl_lowering = True
+                        cyl_lowering_traj_len = len(ctrl._traj)
+                    ee_xy = data.site(meta.ee_site_name).xpos[:2]
+                    cyl_xy = data.body("target_cyl").xpos[:2]
+                    max_cyl_ee_xy_during_lower = max(
+                        max_cyl_ee_xy_during_lower,
+                        float(np.linalg.norm(cyl_xy - ee_xy)),
+                    )
+                for i, aname in enumerate(meta.arm_actuator_names):
+                    data.actuator(aname).ctrl = float(q_cmd[i])
+                data.actuator(meta.gripper_actuator_name).ctrl = (
+                    sb.gripper_cmd_to_ctrl(meta, g_cmd)
+                )
+
+            mujoco.mj_step(model, data)
+            if ctrl.fsm_state == "IDLE" and step > 200:
+                break
+
+    assert ctrl.fsm_state == "IDLE"
+    assert ctrl.status_note == "Completed"
+    assert saw_cyl_lowering is True
+    assert 0 < cyl_lowering_traj_len < 150
+    assert max_cyl_ee_xy_during_lower < 0.03
+
+    tx, ty = sb.TRAY_CENTER_XY
+    for name in ("target_bar", "target_cyl"):
+        pos = data.body(name).xpos
+        assert abs(pos[0] - tx) < 0.052, f"{name} pos={pos}"
+        assert abs(pos[1] - ty) < 0.052, f"{name} pos={pos}"
+        assert pos[2] < 0.04, f"{name} pos={pos}"
