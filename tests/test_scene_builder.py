@@ -88,3 +88,20 @@ def test_overhead_cam_orientation_skybox_and_non_clipped_table():
     luma = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
     assert float(np.percentile(luma, 50)) < 230.0
     assert float(np.std(luma)) > 3.0
+
+
+def test_wrist_cam_upright_horizon_roll():
+    spec, _ = sb.build_scene_spec(seed=0)
+    m = spec.compile()
+    d = mujoco.MjData(m)
+    meta = sb.inspect_so101_meta(m)
+    cid = m.camera(meta.wrist_cam_name).id
+
+    for q_arm in (np.zeros(5), sb.LOOK_POSE_ARM):
+        d.qpos[list(meta.arm_qpos_indices)] = q_arm
+        mujoco.mj_kinematics(m, d)
+        mujoco.mj_camlight(m, d)
+        r_cam = d.cam_xmat[cid].reshape(3, 3)
+        roll_deg = float(np.degrees(np.arctan2(r_cam[2, 0], r_cam[2, 1])))
+        assert abs(roll_deg) < 15.0
+        assert float(r_cam[2, 1]) > 0.3

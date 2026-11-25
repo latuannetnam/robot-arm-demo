@@ -105,7 +105,7 @@ def sample_spawn_poses(
 def _configure_wrist_cam_pose(
     so101_spec: mujoco.MjSpec,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Computes local (pos, xyaxes) on camera_mount aiming 11 cm ahead of gripperframe."""
+    """Computes local (pos, xyaxes) on camera_mount aiming 5 cm ahead of gripperframe in upright (+Z_ee up) orientation."""
     m_tmp = so101_spec.compile()
     d_tmp = mujoco.MjData(m_tmp)
     mujoco.mj_kinematics(m_tmp, d_tmp)
@@ -115,12 +115,12 @@ def _configure_wrist_cam_pose(
     p_cm = d_tmp.body("camera_mount").xpos.copy()
     r_cm = d_tmp.body("camera_mount").xmat.reshape(3, 3).copy()
 
-    p_cam_w = p_ee + r_ee @ np.array([-0.045, 0.055, -0.015], dtype=np.float64)
+    p_cam_w = p_ee + r_ee @ np.array([-0.045, 0.0, 0.062], dtype=np.float64)
     p_tgt_w = p_ee + r_ee @ np.array([0.050, 0.0, 0.0], dtype=np.float64)
 
     z_cam_w = p_cam_w - p_tgt_w
     z_cam_w /= float(np.linalg.norm(z_cam_w))
-    up_hint_w = r_ee @ np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    up_hint_w = r_ee @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
     x_cam_w = np.cross(up_hint_w, z_cam_w)
     x_cam_w /= float(np.linalg.norm(x_cam_w))
     y_cam_w = np.cross(z_cam_w, x_cam_w)
