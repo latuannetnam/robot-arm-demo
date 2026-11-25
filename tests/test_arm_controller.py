@@ -179,3 +179,121 @@ def test_arm_controller_anti_cheat_ast():
             val = node.value.lower()
             assert "_free" not in val and "freejoint" not in val
             assert "target_" not in val or node.value in ("target_bar", "target_cyl")
+
+
+def test_mid_descent_nudge_resets_servo_iter_and_unconverged_cap_relocalizes():
+    spec, _ = sb.build_scene_spec(seed=4)
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    meta = sb.inspect_so101_meta(model)
+    fk_data = mujoco.MjData(model)
+
+    ctrl = ac.VisualServoController(model, meta)
+    # 1) Mid-descent nudge resets servo_iter to 0
+    mujoco.mj_forward(model, data)
+    bar_pos = data.body("target_bar").xpos.copy()
+    q_desc = ac.solve_so101_ik(
+        model,
+        fk_data,
+        meta,
+        np.array([bar_pos[0], bar_pos[1], sb.BAR_TOP_Z + 0.042]),
+        q_seed=sb.LOOK_POSE_ARM,
+    )
+    data.qpos[list(meta.arm_qpos_indices)] = q_desc
+    mujoco.mj_forward(model, data)
+
+    ctrl.current_target = "target_bar"
+    ctrl.fsm_state = "DESCEND_AND_GRASP"
+    ctrl._descend_stage = "descending"
+    ctrl.servo_iter = 10
+    ctrl._converge_streak = 2
+    ctrl._target_xy = np.array([bar_pos[0] + 0.012, bar_pos[1]])
+
+    with mujoco.Renderer(model, height=240, width=320) as r_wr:
+        r_wr.update_scene(data, camera=meta.wrist_cam_name)
+        rgb_wr = r_wr.render().copy()
+
+    ctrl.step_vision(meta.wrist_cam_name, rgb_wr, q_desc, sb.GRIPPER_OPEN_CMD)
+    assert ctrl.fsm_state == "IBVS_ALIGN"
+    assert ctrl.servo_iter == 0
+
+    # 2) LOST resets _converge_streak
+    ctrl._converge_streak = 1
+    blank = np.full((240, 320, 3), 200, dtype=np.uint8)
+    ctrl.step_vision(meta.wrist_cam_name, blank, q_desc, sb.GRIPPER_OPEN_CMD)
+    assert ctrl._converge_streak == 0
+
+    # 3) Unconverged (xy_err > 5 mm) at servo_iter >= 10 re-localizes instead of blind descent
+    q_off = ac.solve_so101_ik(
+        model,
+        fk_data,
+        meta,
+        np.array([bar_pos[0] + 0.012, bar_pos[1], sb.BAR_TOP_Z + 0.050]),
+        q_seed=sb.LOOK_POSE_ARM,
+    )
+    data.qpos[list(meta.arm_qpos_indices)] = q_off
+    mujoco.mj_forward(model, data)
+    with mujoco.Renderer(model, height=240, width=320) as r_wr:
+        r_wr.update_scene(data, camera=meta.wrist_cam_name)
+        rgb_off = r_wr.render().copy()
+    ctrl._enter_ibvs_for_test("target_bar", bar_pos, 0.05)
+    ctrl.servo_iter = 10
+    ctrl.step_vision(meta.wrist_cam_name, rgb_off, q_off, sb.GRIPPER_OPEN_CMD)
+    assert ctrl.fsm_state == "LOCALIZE_COARSE"
+
+
+def test_slip_and_start_pick_use_safe_retract_or_planner():
+    spec, _ = sb.build_scene_spec(seed=0, enable_barrier=True)
+    model = spec.compile()
+    fk_data = mujoco.MjData(model)
+    meta = sb.inspect_so101_meta(model)
+    scene3d = ac.build_obstacle_scene_in_base(
+        model, fk_data, meta, enable_barrier=True
+    )
+
+    ctrl = ac.VisualServoController(model, meta, enable_barrier=True)
+    q_low = ac.solve_so101_ik(
+        model, fk_data, meta, np.array([0.20, 0.06, 0.022]), q_seed=sb.LOOK_POSE_ARM
+    )
+    ctrl._q_cmd = q_low.copy()
+    ctrl.start_pick("pick_bar")
+    assert len(ctrl._traj) > 0
+    for wp in ctrl._traj:
+        chk = ctrl.planner.check_arm_config(scene3d, wp)
+        assert chk["min_clearance_m"] > 0.0
+
+    ctrl._enter_grasp_hold_for_test("target_bar", q_low)
+    for _ in range(35):
+        ctrl.step_control(q_low, 2.0, dt_s=0.02)
+    assert ctrl.fsm_state == "LOCALIZE_COARSE"
+    for wp in ctrl._traj:
+        chk = ctrl.planner.check_arm_config(scene3d, wp)
+        assert chk["min_clearance_m"] > 0.0
+
+
+def test_plan_safe_move_fails_closed_to_idle_when_unsolved(monkeypatch):
+    spec, _ = sb.build_scene_spec(seed=4)
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    meta = sb.inspect_so101_meta(model)
+
+    data.qpos[list(meta.arm_qpos_indices)] = sb.LOOK_POSE_ARM
+    mujoco.mj_forward(model, data)
+
+    ctrl = ac.VisualServoController(model, meta)
+    ctrl.start_pick("pick_bar")
+    ctrl._traj.clear()
+    ctrl._settle_ticks = 5
+    monkeypatch.setattr(
+        ctrl,
+        "plan_safe_move",
+        lambda *a, **kw: {"solved": False, "waypoints": np.zeros((2, 5)), "q_trajectory": np.zeros((2, 5))},
+    )
+    with mujoco.Renderer(model, height=480, width=640) as r_oh:
+        r_oh.update_scene(data, camera=meta.overhead_cam_name)
+        rgb_oh = r_oh.render().copy()
+    ctrl.step_vision(
+        meta.overhead_cam_name, rgb_oh, sb.LOOK_POSE_ARM, sb.GRIPPER_OPEN_CMD
+    )
+    assert ctrl.fsm_state == "IDLE"
+    assert len(ctrl._traj) == 0

@@ -132,3 +132,28 @@ def test_sim_plugin_steps_renderer_nudge_bake_and_exit(tmp_path, monkeypatch):
 
     assert plug.on_exit(mj_messages.ExitEvent()) is False
     assert plug._renderers == {}
+
+
+def test_post_model_preserves_controller_cmd_when_not_randomized():
+    plug, handle = _bind_plugin()
+    plug.on_load_model(mj_messages.LoadModelEvent(path=""))
+    model, data = handle.model, handle.data
+    assert model is not None and data is not None
+    meta = sb.inspect_so101_meta(model)
+
+    q_custom = np.array([0.15, -0.30, 0.70, 1.05, 0.20], dtype=np.float64)
+    data.qpos[list(meta.arm_qpos_indices)] = q_custom
+    data.joint(meta.gripper_joint_name).qpos = sb.gripper_cmd_to_ctrl(meta, 35.0)
+    mujoco.mj_forward(model, data)
+
+    plug.randomize_requested = False
+    plug.on_post_model(mj_messages.PostModelEvent(model=model, data=data, path=""))
+    assert plug.controller is not None
+    assert np.allclose(plug.controller._q_cmd, q_custom, atol=1e-6)
+    assert abs(plug.controller._g_cmd - 35.0) < 1e-3
+
+    plug.on_pre_step(mj_messages.PreStepEvent(model=model, data=data))
+    ctrl_out = np.array(
+        [float(data.actuator(a).ctrl[0]) for a in meta.arm_actuator_names]
+    )
+    assert np.allclose(ctrl_out, q_custom, atol=1e-6)

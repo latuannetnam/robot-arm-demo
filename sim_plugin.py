@@ -121,6 +121,14 @@ class SimPlugin(plugin.SimPlugin):
             self.randomize_requested = False
             self._apply_initial_poses(event.model, event.data)
             self.controller.reset()
+        else:
+            q_meas = event.data.qpos[list(self.meta.arm_qpos_indices)].copy()
+            g_meas = sb.gripper_qpos_to_cmd(
+                self.meta,
+                float(event.data.joint(self.meta.gripper_joint_name).qpos[0]),
+            )
+            self.controller._q_cmd = q_meas
+            self.controller._g_cmd = g_meas
 
     @messages.handler
     def on_hot_reload(self, event: messages.HotReloadEvent) -> None:

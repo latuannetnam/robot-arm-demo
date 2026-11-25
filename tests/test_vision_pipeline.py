@@ -171,6 +171,28 @@ def test_border_clipped_contour_returns_lost():
     assert det.status == "LOST"
 
 
+def test_wrist_roi_bottom_border_clipped_returns_lost():
+    spec, _ = sb.build_scene_spec(seed=0)
+    m = spec.compile()
+    fk = mujoco.MjData(m)
+    meta = sb.inspect_so101_meta(m)
+    cal = vp.compute_camera_calib(
+        m, fk, meta, meta.wrist_cam_name, sb.LOOK_POSE_ARM, sb.GRIPPER_OPEN_CMD, 320, 240
+    )
+    # Magenta patch crossing the wrist ROI bottom cutoff (y1 = 240 - int(0.08*240) = 221)
+    rgb = np.full((240, 320, 3), 200, dtype=np.uint8)
+    rgb[200:235, 130:190] = np.array([209, 26, 219], dtype=np.uint8)
+    det = vp.estimate_target_pose_from_rgb(
+        rgb,
+        "target_bar",
+        cal,
+        sb.Z_TABLE + sb.BAR_TOP_Z,
+        use_roi=True,
+        border_margin_px=4,
+    )
+    assert det.status == "LOST"
+
+
 def test_pca_yaw_continuity_across_180_flip():
     import cv2
 

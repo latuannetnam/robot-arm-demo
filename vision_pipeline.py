@@ -221,13 +221,14 @@ def estimate_target_pose_from_rgb(
         )
 
     if border_margin_px > 0:
+        roi_bottom = (h - int(0.08 * h)) if use_roi else h
         x_min, y_min = int(best_cnt[:, 0].min()), int(best_cnt[:, 1].min())
         x_max, y_max = int(best_cnt[:, 0].max()), int(best_cnt[:, 1].max())
         if (
             x_min < border_margin_px
             or y_min < border_margin_px
             or x_max >= (w - border_margin_px)
-            or y_max >= (h - border_margin_px)
+            or y_max >= (roi_bottom - border_margin_px)
         ):
             return VisionDetection(
                 status="LOST",

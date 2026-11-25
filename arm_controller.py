@@ -364,16 +364,49 @@ class VisualServoController:
                 "waypoints": np.vstack([r1["waypoints"], r2["waypoints"][1:]]),
                 "q_trajectory": q_traj,
             }
-        q_traj = mp.resample_waypoints_cosine(
-            np.vstack([q_start, q_mid, q_goal]),
-            max_joint_vel_rad_s=max_vel,
-            control_dt_s=0.02,
-        )
         return {
             "solved": False,
             "waypoints": np.vstack([q_start, q_mid, q_goal]),
-            "q_trajectory": q_traj,
+            "q_trajectory": np.empty((0, len(q_start)), dtype=np.float64),
         }
+
+    def _plan_return_to_look(self, q_current: np.ndarray) -> bool:
+        """Safely lifts clear of table/targets if low, then plans path to LOOK_POSE_ARM."""
+        ee_pos, _ = self._ee_fk(q_current)
+        prefix_traj: np.ndarray | None = None
+        q_plan_start = q_current.copy()
+        if float(ee_pos[2]) < 0.09:
+            p_up = np.array([ee_pos[0], ee_pos[1], 0.115], dtype=np.float64)
+            prefix_traj = self._plan_linear_vertical(
+                q_current,
+                p_up,
+                None,
+                approach_dir_world=None,
+                num_steps=6,
+                max_vel=0.6,
+            )
+            q_plan_start = prefix_traj[-1].copy()
+
+        scene3d = build_obstacle_scene_in_base(
+            self.model, self.fk_data, self.meta, enable_barrier=self.enable_barrier
+        )
+        res = self.plan_safe_move(
+            scene3d, q_plan_start, sb.LOOK_POSE_ARM, max_vel=1.2
+        )
+        if not res["solved"]:
+            self._queue.clear()
+            self._traj.clear()
+            self.fsm_state = "IDLE"
+            self.status_note = "Safe return path planning failed"
+            return False
+
+        self._traj.clear()
+        if prefix_traj is not None:
+            for wp in prefix_traj:
+                self._traj.append(wp)
+        for wp in res["q_trajectory"]:
+            self._traj.append(wp)
+        return True
 
     def _plan_linear_vertical(
         self,
@@ -426,12 +459,9 @@ class VisualServoController:
             self.current_target = ""
             self.status_note = "Completed"
             self._g_cmd = sb.GRIPPER_OPEN_CMD
-            self._enqueue_waypoints(
-                np.vstack([self._q_cmd, sb.LOOK_POSE_ARM]), max_vel=1.15
-            )
+            self._plan_return_to_look(self._q_cmd)
             return
         self.current_target = self._queue.pop(0)
-        self.fsm_state = "LOCALIZE_COARSE"
         self.servo_iter = 0
         self._coarse_miss = 0
         self._retract_attempts = 0
@@ -439,12 +469,11 @@ class VisualServoController:
         self._prev_yaw = None
         self.err_history_xy = []
         self.err_history_yaw = []
-        self.status_note = f"Localizing {self.current_target}"
         self._g_cmd = sb.GRIPPER_OPEN_CMD
-        self._enqueue_waypoints(
-            np.vstack([self._q_cmd, sb.LOOK_POSE_ARM]), max_vel=1.25
-        )
-        self._settle_ticks = 0
+        if self._plan_return_to_look(self._q_cmd):
+            self.fsm_state = "LOCALIZE_COARSE"
+            self.status_note = f"Localizing {self.current_target}"
+            self._settle_ticks = 0
 
     def stop(self) -> None:
         self._queue.clear()
@@ -618,6 +647,12 @@ class VisualServoController:
                 self.model, self.fk_data, self.meta, enable_barrier=self.enable_barrier
             )
             res = self.plan_safe_move(scene3d, q_arm_meas, q_hover, max_vel=1.2)
+            if not res["solved"]:
+                self._queue.clear()
+                self._traj.clear()
+                self.fsm_state = "IDLE"
+                self.status_note = "Hover path planning failed"
+                return det
             self._traj.clear()
             for wp in res["q_trajectory"]:
                 self._traj.append(wp)
@@ -628,6 +663,7 @@ class VisualServoController:
 
         if self.fsm_state == "IBVS_ALIGN" and cam_name == self.meta.wrist_cam_name:
             if det.status != "OK":
+                self._converge_streak = 0
                 self._retract_attempts += 1
                 if self._retract_attempts <= 2:
                     ee_pos, _ = self._ee_fk(q_arm_meas)
@@ -650,13 +686,11 @@ class VisualServoController:
                     )
                 else:
                     self._retract_attempts = 0
-                    self.fsm_state = "LOCALIZE_COARSE"
                     self._prev_yaw = None
-                    self._enqueue_waypoints(
-                        np.vstack([q_arm_meas, sb.LOOK_POSE_ARM]), max_vel=1.2
-                    )
-                    self._settle_ticks = 0
-                    self.status_note = "Re-localizing via overhead_cam"
+                    if self._plan_return_to_look(q_arm_meas):
+                        self.fsm_state = "LOCALIZE_COARSE"
+                        self._settle_ticks = 0
+                        self.status_note = "Re-localizing via overhead_cam"
                 return det
 
             self._retract_attempts = 0
@@ -687,8 +721,20 @@ class VisualServoController:
                 self._desired_close_yaw is None or yaw_err_rad < np.deg2rad(2.0)
             )
             self._converge_streak = self._converge_streak + 1 if converged else 0
-            if self._converge_streak >= 2 or self.servo_iter >= 10:
+            if self._converge_streak >= 2:
                 self._start_descend()
+                return det
+            if self.servo_iter >= 10:
+                if xy_err_m < 0.005:
+                    self._start_descend()
+                else:
+                    self.servo_iter = 0
+                    self._converge_streak = 0
+                    self._prev_yaw = None
+                    if self._plan_return_to_look(q_arm_meas):
+                        self.fsm_state = "LOCALIZE_COARSE"
+                        self._settle_ticks = 0
+                        self.status_note = "IBVS unconverged; re-localizing"
                 return det
 
             self.servo_iter += 1
@@ -744,6 +790,7 @@ class VisualServoController:
                         np.vstack([q_arm_meas, q_hover]), max_vel=0.8
                     )
                     self.fsm_state = "IBVS_ALIGN"
+                    self.servo_iter = 0
                     self._converge_streak = 0
                     self._settle_ticks = 0
                     self.status_note = "Nudge detected mid-descent; re-aligning"
@@ -784,13 +831,11 @@ class VisualServoController:
                 if self._hold_ticks <= 0:
                     if float(gripper_cmd_meas) < 8.0:
                         self._g_cmd = sb.GRIPPER_OPEN_CMD
-                        self.fsm_state = "LOCALIZE_COARSE"
                         self._prev_yaw = None
-                        self._enqueue_waypoints(
-                            np.vstack([q_arm_meas, sb.LOOK_POSE_ARM]), max_vel=1.2
-                        )
-                        self._settle_ticks = 0
-                        self.status_note = "Grasp slip detected; re-localizing"
+                        if self._plan_return_to_look(q_arm_meas):
+                            self.fsm_state = "LOCALIZE_COARSE"
+                            self._settle_ticks = 0
+                            self.status_note = "Grasp slip detected; re-localizing"
                     else:
                         self._start_lift_and_place()
         elif self.fsm_state == "LIFT_AND_PLACE":
@@ -813,6 +858,12 @@ class VisualServoController:
                     enable_barrier=self.enable_barrier,
                 )
                 res = self.plan_safe_move(scene3d, q_arm_meas, q_above, max_vel=1.1)
+                if not res["solved"]:
+                    self._queue.clear()
+                    self._traj.clear()
+                    self.fsm_state = "IDLE"
+                    self.status_note = "Tray path planning failed"
+                    return self._q_cmd.copy(), float(self._g_cmd)
                 self._traj.clear()
                 for wp in res["q_trajectory"]:
                     self._traj.append(wp)
