@@ -299,7 +299,7 @@ def build_scene_spec(
         type=mujoco.mjtGeom.mjGEOM_BOX,
         pos=[0.0, 0.0, bar_hz - bar_cap_hz],
         size=[bar_hx, bar_hy, bar_cap_hz],
-        rgba=[0.96, 0.38, 0.12, 1.0],
+        rgba=[0.82, 0.10, 0.86, 1.0],
         condim=6,
         friction=[0.8, 0.005, 0.005],
         density=500.0,

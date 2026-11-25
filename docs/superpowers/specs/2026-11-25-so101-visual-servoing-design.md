@@ -24,7 +24,7 @@ Mục tiêu cốt lõi là giúp người dùng trải nghiệm và kiểm chứ
 
 ### Mục tiêu (Goals)
 - **Cảnh vật chân thực chuẩn Menagerie:** Tải mô hình gốc `robotstudio_so101/so101.xml` cùng các file mesh `.stl` từ MuJoCo Menagerie vào `assets/robotstudio_so101/`, gắn lên mặt bàn thao tác có khay phân loại rỗng (cấu tạo từ 5 tấm hộp mỏng: 1 đáy + 4 thành để khoang bên trong thông thoáng, không lấp đặc), **tùy chọn bật/tắt vách ngăn vật cản (`Barrier Wall`)** giữa vùng gắp và khay, và 2 vật thể mẫu dùng nắp màu định danh trên mặt phẳng đỉnh (**Top-face Cap**, khử hoàn toàn sai số thị sai thành bên xuống `< 0.3 mm`):
-  1. **Thanh chữ nhật dài (`target_bar`)**: kích thước `6.0 cm × 2.0 cm × 2.0 cm`, thân xám tối mờ, mặt trên phủ lớp màu cam nổi bật dày `1 mm`, tỷ lệ dị hướng `anisotropy >= 2.0`, buộc robot tự động xoay khớp `wrist_roll` sao cho hai má kẹp vuông góc với trục dài của thanh.
+  1. **Thanh chữ nhật dài (`target_bar`)**: kích thước `6.0 cm × 2.0 cm × 2.0 cm`, thân xám tối mờ, mặt trên phủ lớp màu tím hồng (magenta) nổi bật dày `1 mm`, tỷ lệ dị hướng `anisotropy >= 2.0`, buộc robot tự động xoay khớp `wrist_roll` sao cho hai má kẹp vuông góc với trục dài của thanh.
   2. **Khối trụ tròn đứng (`target_cyl`)**: bán kính `1.5 cm`, cao `3.0 cm`, thân xám tối mờ, mặt trên phủ lớp màu xanh ngọc nổi bật dày `1 mm`, `anisotropy < 2.0`, minh họa robot tự nhận biết vật đối xứng tròn và giữ góc cổ tay trung tính khi căn tâm XY.
 - **Vòng lặp thị giác 2 giai đoạn 100% CPU:**
   1. `overhead_cam` chụp toàn cảnh bàn, phân đoạn màu HSV và gọi `rgb_localization.ray_plane_contour_pose` để ước lượng tọa độ thô `(x_0, y_0, yaw_0)`.
@@ -128,7 +128,7 @@ c:\Users\latuan\Programming\robotics\robot-arm-demo\
   - Đặt tại `[0.17, -0.15, 0.0]`, kích thước lòng trong `11.0 cm × 11.0 cm`, chiều cao thành `3.0 cm`, độ dày vách `0.8 cm`.
   - Ghép từ **5 tấm `mjGEOM_BOX` tĩnh riêng biệt** (1 đáy + 4 thành) để khoang bên trong hoàn toàn rỗng.
 - **2 Vật thể mục tiêu (có `freejoint`, `condim = 6` để dừng hẳn trên bàn, dùng Top-face Cap chống thị sai 3D):**
-  - `target_bar`: thân hộp xám tối mờ (`rgba = [0.22, 0.24, 0.27, 1.0]`, `size = [0.030, 0.010, 0.0095]`) ghép cứng thêm tấm nắp đỉnh dày `1 mm` phủ trọn mặt trên (`size = [0.030, 0.010, 0.0005]`, tâm tại `z_local = +0.0095`), màu cam nổi bật (`rgba = [0.96, 0.38, 0.12, 1.0]`), tổng kích thước `6.0 × 2.0 × 2.0 cm`.
+  - `target_bar`: thân hộp xám tối mờ (`rgba = [0.22, 0.24, 0.27, 1.0]`, `size = [0.030, 0.010, 0.0095]`) ghép cứng thêm tấm nắp đỉnh dày `1 mm` phủ trọn mặt trên (`size = [0.030, 0.010, 0.0005]`, tâm tại `z_local = +0.0095`), màu tím hồng (magenta) nổi bật (`rgba = [0.82, 0.10, 0.86, 1.0]`), tổng kích thước `6.0 × 2.0 × 2.0 cm`.
   - `target_cyl`: thân trụ xám tối mờ (`rgba = [0.22, 0.24, 0.27, 1.0]`, `size = [0.015, 0.0145]`) ghép cứng thêm đĩa nắp đỉnh dày `1 mm` (`size = [0.015, 0.0005]`, tâm tại `z_local = +0.0145`), màu xanh ngọc nổi bật (`rgba = [0.10, 0.72, 0.78, 1.0]`), tổng đường kính `3.0 cm`, cao `3.0 cm`.
 - **Vách ngăn vật cản tùy chọn (`barrier_wall`, chỉ sinh khi `enable_barrier = True`):**
   - Tấm hộp đứng tĩnh tại `pos = [0.18, -0.055, 0.035]`, `size = [0.065, 0.005, 0.035]` (rộng `13.0 cm`, dày `1.0 cm`, cao `7.0 cm`), màu đỏ cảnh báo nhạt.

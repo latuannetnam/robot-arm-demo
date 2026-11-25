@@ -1,0 +1,325 @@
+"""CPU-only HSV segmentation, ray-plane 3D localization, and debug overlays."""
+
+import dataclasses
+import pathlib
+import sys
+from typing import Any, Literal
+
+import cv2
+import mujoco
+import numpy as np
+
+_SKILLS_ROOT = pathlib.Path(r"C:\Users\latuan\.gemini\config\plugins\robotics\skills")
+for _sub in (
+    _SKILLS_ROOT / "rgb-object-localization" / "scripts",
+    _SKILLS_ROOT / "visual-servoing" / "scripts",
+):
+    _s = str(_sub)
+    if _s not in sys.path:
+        sys.path.insert(0, _s)
+
+from ibvs import Ibvs  # noqa: E402
+import rgb_localization  # noqa: E402
+import scene_builder as sb  # noqa: E402
+
+_CV_FROM_MJ_CAM = np.diag([1.0, -1.0, -1.0])
+
+TARGET_SPECS: dict[str, dict[str, Any]] = {
+    "target_bar": {
+        "hsv_ranges": [((138, 90, 70), (165, 255, 255))],
+        "top_z_m": sb.BAR_TOP_Z,
+        "bgr": (219, 26, 209),
+    },
+    "target_cyl": {
+        "hsv_ranges": [((80, 90, 70), (108, 255, 255))],
+        "top_z_m": sb.CYL_TOP_Z,
+        "bgr": (199, 184, 25),
+    },
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class CameraCalib:
+    """Calibrated pinhole intrinsics and OpenCV-frame camera poses."""
+
+    K: np.ndarray
+    fx_px: float
+    fy_px: float
+    cx_px: float
+    cy_px: float
+    T_world_cam: np.ndarray
+    T_ee_cam: np.ndarray
+    T_world_ee: np.ndarray
+
+
+@dataclasses.dataclass(frozen=True)
+class VisionDetection:
+    """Result of single-frame HSV ray-plane localization."""
+
+    status: Literal["OK", "LOST"]
+    x_m: float = 0.0
+    y_m: float = 0.0
+    z_m: float = 0.0
+    yaw_rad: float = 0.0
+    anisotropy: float = 1.0
+    u_px: float = 0.0
+    v_px: float = 0.0
+    contour_uv: np.ndarray | None = None
+    crosshair_uv: tuple[float, float] | None = None
+    axis_uv: tuple[float, float, float, float] | None = None
+    reason: str = ""
+
+
+def _mat4(rot: np.ndarray, pos: np.ndarray) -> np.ndarray:
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = np.asarray(rot, dtype=np.float64).reshape(3, 3)
+    mat[:3, 3] = np.asarray(pos, dtype=np.float64)[:3]
+    return mat
+
+
+def compute_camera_calib(
+    model: mujoco.MjModel,
+    fk_data: mujoco.MjData,
+    meta: sb.RobotKinematicsMeta,
+    cam_name: str,
+    q_arm: np.ndarray,
+    gripper_cmd: float,
+    width: int,
+    height: int,
+) -> CameraCalib:
+    """Computes K, T_world_cam, T_ee_cam solely from measured arm joints."""
+    fk_data.qpos[:] = model.qpos0
+    fk_data.qpos[list(meta.arm_qpos_indices)] = np.asarray(q_arm, dtype=np.float64)
+    grip_adr = int(model.joint(meta.gripper_joint_name).qposadr[0])
+    fk_data.qpos[grip_adr] = sb.gripper_cmd_to_ctrl(meta, gripper_cmd)
+    mujoco.mj_kinematics(model, fk_data)
+    mujoco.mj_camlight(model, fk_data)
+
+    cid = int(model.camera(cam_name).id)
+    ss = model.cam_sensorsize[cid]
+    intr = model.cam_intrinsic[cid]
+    if float(ss[0]) > 0.0 and float(ss[1]) > 0.0:
+        fx = float(intr[0] / ss[0] * width)
+        fy = float(intr[1] / ss[1] * height)
+        cx = float((0.5 - intr[2] / ss[0]) * width)
+        cy = float((0.5 + intr[3] / ss[1]) * height)
+    else:
+        fy = float(0.5 * height / np.tan(0.5 * np.deg2rad(model.cam_fovy[cid])))
+        fx, cx, cy = fy, 0.5 * float(width), 0.5 * float(height)
+    k_mat = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+    r_cv = fk_data.cam_xmat[cid].reshape(3, 3) @ _CV_FROM_MJ_CAM
+    t_wc = _mat4(r_cv, fk_data.cam_xpos[cid])
+    sid = int(model.site(meta.ee_site_name).id)
+    t_we = _mat4(fk_data.site_xmat[sid], fk_data.site_xpos[sid])
+    t_ec = np.linalg.inv(t_we) @ t_wc
+    return CameraCalib(
+        K=k_mat,
+        fx_px=fx,
+        fy_px=fy,
+        cx_px=cx,
+        cy_px=cy,
+        T_world_cam=t_wc,
+        T_ee_cam=t_ec,
+        T_world_ee=t_we,
+    )
+
+
+def build_wrist_roi_mask(
+    width: int, height: int, border_px: int = 4
+) -> np.ndarray:
+    """Masks out fixed jaw shroud edges and outer image border."""
+    roi = np.zeros((height, width), dtype=np.uint8)
+    y0 = max(border_px, 0)
+    y1 = max(y0 + 1, height - max(border_px, int(0.08 * height)))
+    x0 = max(border_px, 0)
+    x1 = max(x0 + 1, width - border_px)
+    roi[y0:y1, x0:x1] = 255
+    return roi
+
+
+def segment_target_hsv(rgb: np.ndarray, target_name: str) -> np.ndarray:
+    """Segments target top-face cap from an RGB frame using HSV bounds."""
+    if target_name not in TARGET_SPECS:
+        raise ValueError(f"Unknown target {target_name!r}")
+    hsv = cv2.cvtColor(np.asarray(rgb, dtype=np.uint8), cv2.COLOR_RGB2HSV)
+    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    for lo, hi in TARGET_SPECS[target_name]["hsv_ranges"]:
+        mask = cv2.bitwise_or(
+            mask,
+            cv2.inRange(
+                hsv,
+                np.asarray(lo, dtype=np.uint8),
+                np.asarray(hi, dtype=np.uint8),
+            ),
+        )
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    return mask
+
+
+def _project_world_point(
+    calib: CameraCalib, pt_world: np.ndarray
+) -> tuple[float, float] | None:
+    p_cam = (
+        np.linalg.inv(calib.T_world_cam)
+        @ np.array([pt_world[0], pt_world[1], pt_world[2], 1.0], dtype=np.float64)
+    )[:3]
+    if float(p_cam[2]) <= 1e-6:
+        return None
+    u = float(calib.cx_px + calib.fx_px * p_cam[0] / p_cam[2])
+    v = float(calib.cy_px + calib.fy_px * p_cam[1] / p_cam[2])
+    return (u, v)
+
+
+def estimate_target_pose_from_rgb(
+    rgb: np.ndarray,
+    target_name: str,
+    calib: CameraCalib,
+    z_plane_m: float,
+    *,
+    use_roi: bool = False,
+    prev_yaw_rad: float | None = None,
+    hover_dist_m: float | None = None,
+    approach_axis_ee: np.ndarray | None = None,
+    min_area_px: float = 80.0,
+    border_margin_px: int = 4,
+) -> VisionDetection:
+    """Estimates target 3D tabletop pose and PCA axis from RGB frame."""
+    h, w = rgb.shape[:2]
+    crosshair_uv: tuple[float, float] | None = None
+    if hover_dist_m is not None and approach_axis_ee is not None:
+        try:
+            proj = Ibvs(
+                calib.fx_px, calib.fy_px, calib.cx_px, calib.cy_px
+            ).project_ee_point(hover_dist_m * approach_axis_ee, calib.T_ee_cam)
+            crosshair_uv = (proj["u_px"], proj["v_px"])
+        except ValueError:
+            crosshair_uv = None
+
+    mask = segment_target_hsv(rgb, target_name)
+    roi = build_wrist_roi_mask(w, h, border_px=0) if use_roi else None
+    work = np.where(roi > 0, mask, np.uint8(0)) if roi is not None else mask
+
+    contours, _ = cv2.findContours(
+        work, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
+    )
+    best_cnt: np.ndarray | None = None
+    best_area = 0.0
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        if area >= min_area_px and area > best_area:
+            best_area = area
+            best_cnt = cnt.reshape(-1, 2)
+
+    if best_cnt is None:
+        return VisionDetection(
+            status="LOST",
+            crosshair_uv=crosshair_uv,
+            reason="no_contour_above_min_area",
+        )
+
+    if border_margin_px > 0:
+        x_min, y_min = int(best_cnt[:, 0].min()), int(best_cnt[:, 1].min())
+        x_max, y_max = int(best_cnt[:, 0].max()), int(best_cnt[:, 1].max())
+        if (
+            x_min < border_margin_px
+            or y_min < border_margin_px
+            or x_max >= (w - border_margin_px)
+            or y_max >= (h - border_margin_px)
+        ):
+            return VisionDetection(
+                status="LOST",
+                contour_uv=best_cnt.astype(np.float64),
+                crosshair_uv=crosshair_uv,
+                reason="contour_clipped_at_border",
+            )
+
+    if use_roi:
+        pose = Ibvs.ray_plane_contour_pose(
+            mask,
+            calib.fx_px,
+            calib.fy_px,
+            calib.cx_px,
+            calib.cy_px,
+            calib.T_world_cam,
+            z_plane_m,
+            min_area_px=min_area_px,
+            roi_mask=roi,
+            prev_yaw_rad=prev_yaw_rad,
+        )
+    else:
+        pose = rgb_localization.ray_plane_contour_pose(
+            mask,
+            calib.K,
+            calib.T_world_cam,
+            z_plane_m,
+            min_area_px=min_area_px,
+            prev_yaw_rad=prev_yaw_rad,
+        )
+    if pose is None:
+        return VisionDetection(
+            status="LOST",
+            crosshair_uv=crosshair_uv,
+            reason="ray_plane_projection_failed",
+        )
+
+    center_w = np.array([pose["x_m"], pose["y_m"], pose["z_m"]], dtype=np.float64)
+    center_uv = _project_world_point(calib, center_w)
+    u_px = float(pose.get("u_px", center_uv[0] if center_uv else 0.5 * w))
+    v_px = float(pose.get("v_px", center_uv[1] if center_uv else 0.5 * h))
+
+    axis_uv: tuple[float, float, float, float] | None = None
+    dir_w = np.array(
+        [np.cos(pose["yaw_rad"]), np.sin(pose["yaw_rad"]), 0.0],
+        dtype=np.float64,
+    )
+    p_tip = _project_world_point(calib, center_w + 0.03 * dir_w)
+    if p_tip is not None:
+        axis_uv = (u_px, v_px, p_tip[0], p_tip[1])
+
+    return VisionDetection(
+        status="OK",
+        x_m=float(pose["x_m"]),
+        y_m=float(pose["y_m"]),
+        z_m=float(pose["z_m"]),
+        yaw_rad=float(pose["yaw_rad"]),
+        anisotropy=float(pose["anisotropy"]),
+        u_px=u_px,
+        v_px=v_px,
+        contour_uv=best_cnt.astype(np.float64),
+        crosshair_uv=crosshair_uv,
+        axis_uv=axis_uv,
+        reason="ok",
+    )
+
+
+def annotate_camera_frame(rgb: np.ndarray, det: VisionDetection) -> np.ndarray:
+    """Draws contour, target center, PCA axis, and EE crosshair onto an RGB copy."""
+    out = np.asarray(rgb, dtype=np.uint8).copy()
+    if det.contour_uv is not None and len(det.contour_uv) >= 3:
+        pts = np.round(det.contour_uv).astype(np.int32).reshape(-1, 1, 2)
+        color = (0, 230, 80) if det.status == "OK" else (240, 60, 60)
+        cv2.polylines(out, [pts], isClosed=True, color=color, thickness=2)
+
+    if det.crosshair_uv is not None:
+        cx, cy = int(round(det.crosshair_uv[0])), int(round(det.crosshair_uv[1]))
+        cv2.drawMarker(
+            out,
+            (cx, cy),
+            (255, 220, 40),
+            markerType=cv2.MARKER_CROSS,
+            markerSize=14,
+            thickness=2,
+        )
+
+    if det.status == "OK":
+        ux, vy = int(round(det.u_px)), int(round(det.v_px))
+        cv2.circle(out, (ux, vy), 4, (50, 220, 255), -1)
+        if det.anisotropy >= 2.0 and det.axis_uv is not None:
+            p0 = (int(round(det.axis_uv[0])), int(round(det.axis_uv[1])))
+            p1 = (int(round(det.axis_uv[2])), int(round(det.axis_uv[3])))
+            cv2.arrowedLine(out, p0, p1, (255, 110, 220), 2, tipLength=0.25)
+
+    return out
