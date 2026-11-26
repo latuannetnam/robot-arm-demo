@@ -30,6 +30,27 @@ def test_viewer_plugin_caches_telemetry():
     assert plug.active_cam == "wrist_cam"
 
 
+def test_viewer_plugin_syncs_scene_config_on_revision_bump():
+    plug = vp.ViewerPlugin()
+    snap1 = user_messages.VisionTelemetrySnapshot(
+        seed=4,
+        bar_scale=1.2,
+        cyl_scale=0.9,
+        enable_barrier=True,
+        config_revision=2,
+    )
+    plug.on_telemetry(snap1)
+    assert plug.seed == 4
+    assert abs(plug.bar_scale - 1.2) < 1e-6
+    assert abs(plug.cyl_scale - 0.9) < 1e-6
+    assert plug.enable_barrier is True
+
+    # Local slider edit not overwritten while revision stays unchanged
+    plug.seed = 5
+    plug.on_telemetry(snap1)
+    assert plug.seed == 5
+
+
 def test_headless_studiod_smoke(tmp_path):
     workspace = pathlib.Path(__file__).resolve().parent.parent
     studiod = pathlib.Path(

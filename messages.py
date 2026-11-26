@@ -57,3 +57,8 @@ class VisionTelemetrySnapshot(messages.Snapshot):
     axis_uv: tuple[float, float, float, float] | None = None
     err_history_xy: tuple[float, ...] = ()
     err_history_yaw: tuple[float, ...] = ()
+    seed: int = 0
+    bar_scale: float = 1.0
+    cyl_scale: float = 1.0
+    enable_barrier: bool = False
+    config_revision: int = 0
