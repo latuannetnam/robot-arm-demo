@@ -1,4 +1,5 @@
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -56,6 +57,8 @@ def test_headless_studiod_smoke(tmp_path):
     studiod = pathlib.Path(
         r"C:\Users\latuan\.gemini\config\plugins\robotics\skills\mujoco-studio-sidecar\scripts\studiod.py"
     )
+    env = os.environ.copy()
+    env["SO101_DISABLE_BRIDGE"] = "1"
     proc = subprocess.run(
         [
             sys.executable,
@@ -66,6 +69,7 @@ def test_headless_studiod_smoke(tmp_path):
             "--headless_test_steps=45",
             "--no-scaffold",
         ],
+        env=env,
         capture_output=True,
         text=True,
         timeout=60,

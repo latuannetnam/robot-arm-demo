@@ -10,6 +10,7 @@ from mujoco.studio import messages
 from mujoco.studio import plugin
 import numpy as np
 
+import agent_bridge as ab
 import arm_controller as ac
 import messages as user_messages
 import scene_builder as sb
@@ -37,6 +38,8 @@ class SimPlugin(plugin.SimPlugin):
     _pending_nudge: bool = False
     _nudge_seq: int = 0
     _force_preview: bool = True
+    _config_revision: int = 0
+    _bridge: Any = None
     _renderers: dict[str, mujoco.Renderer] | None = None
 
     def _close_renderers(self) -> None:
@@ -66,6 +69,12 @@ class SimPlugin(plugin.SimPlugin):
         importlib.reload(vp)
         importlib.reload(ac)
 
+    def _ensure_bridge(self) -> None:
+        if self._bridge is None:
+            self._bridge = ab.ensure_bridge()
+        if self._bridge is not None:
+            self._bridge.attach_plugin(self)
+
     def _apply_initial_poses(
         self, model: mujoco.MjModel, data: mujoco.MjData
     ) -> None:
@@ -92,6 +101,8 @@ class SimPlugin(plugin.SimPlugin):
     def on_load_model(self, event: messages.LoadModelEvent) -> bool:
         if event.path:
             return False
+        if self._bridge is not None:
+            self._bridge.mark_sim_tick()
         self._reload_helpers()
         self.spec, watch_paths = sb.build_scene_spec(
             seed=self.seed,
@@ -131,11 +142,15 @@ class SimPlugin(plugin.SimPlugin):
             )
             self.controller._q_cmd = q_meas
             self.controller._g_cmd = g_meas
+        self._ensure_bridge()
+        if self._bridge is not None:
+            self._bridge.notify_post_model()
 
     @messages.handler
     def on_hot_reload(self, event: messages.HotReloadEvent) -> None:
         if self in event.plugins:
             self._reload_helpers()
+            self._ensure_bridge()
             self.handle.reload()
 
     @messages.handler
@@ -225,10 +240,176 @@ class SimPlugin(plugin.SimPlugin):
         data.joint(jname).qvel[:] = 0.0
         mujoco.mj_forward(model, data)
 
+    def _build_vision_only_status(
+        self, model: mujoco.MjModel, data: mujoco.MjData, sim_time: float
+    ) -> dict[str, Any]:
+        assert self.meta is not None and self.controller is not None
+        q_meas = data.qpos[list(self.meta.arm_qpos_indices)].copy()
+        g_meas = sb.gripper_qpos_to_cmd(
+            self.meta, float(data.joint(self.meta.gripper_joint_name).qpos[0])
+        )
+        ee_pos, _ = self.controller._ee_fk(q_meas)
+        return {
+            "ok": True,
+            "error_code": self.controller.last_error_code,
+            "sim_time": round(float(sim_time), 4),
+            "fsm_state": self.controller.fsm_state,
+            "is_busy": self.controller.is_busy(),
+            "status_note": self.controller.status_note,
+            "action_seq": int(self.controller.action_seq),
+            "last_action_ok": bool(self.controller.last_action_ok),
+            "last_error_code": self.controller.last_error_code,
+            "ee_pos_m": [round(float(v), 4) for v in ee_pos],
+            "q_arm_rad": [round(float(v), 4) for v in q_meas],
+            "gripper_meas_pct": round(float(g_meas), 2),
+            "enable_barrier": bool(self.enable_barrier),
+            "seed": int(self.seed),
+            "bar_scale": round(float(self.bar_scale), 3),
+            "cyl_scale": round(float(self.cyl_scale), 3),
+            "config_revision": int(self._config_revision),
+        }
+
+    def execute_bridge_observe(
+        self,
+        kind: str,
+        payload: dict[str, Any],
+        model: mujoco.MjModel,
+        data: mujoco.MjData,
+        sim_time: float,
+    ) -> tuple[int, dict[str, Any], dict[str, np.ndarray]]:
+        if self.meta is None or self.controller is None:
+            return 503, {"ok": False, "error_code": "sim_paused", "message": "Simulation not initialized"}, {}
+        state = self._build_vision_only_status(model, data, sim_time)
+        if kind == "status":
+            return 200, state, {}
+
+        cam_sel = str(payload.get("cam", "both")).lower()
+        use_grid = bool(payload.get("grid", False))
+        grid_z = float(payload.get("grid_z", 0.0))
+        q_meas = data.qpos[list(self.meta.arm_qpos_indices)].copy()
+        g_meas = sb.gripper_qpos_to_cmd(
+            self.meta, float(data.joint(self.meta.gripper_joint_name).qpos[0])
+        )
+        imgs: dict[str, np.ndarray] = {}
+        cams: list[tuple[str, str, int, int]] = []
+        if cam_sel in ("both", "overhead", "overhead_cam"):
+            cams.append((self.meta.overhead_cam_name, "obs_oh", 640, 480))
+        if cam_sel in ("both", "wrist", "wrist_cam"):
+            cams.append((self.meta.wrist_cam_name, "obs_wr", 320, 240))
+        for cam_name, rkey, w, h in cams:
+            ren = self._get_renderer(model, rkey, w, h)
+            ren.update_scene(data, camera=cam_name)
+            rgb = ren.render().copy()
+            if use_grid:
+                cal = vp.compute_camera_calib(
+                    model, self.controller.fk_data, self.meta, cam_name, q_meas, g_meas, w, h
+                )
+                rgb = vp.draw_world_xy_grid(rgb, cal, z_plane_m=grid_z)
+            imgs[cam_name] = rgb
+        return 200, state, imgs
+
+    def execute_bridge_command(
+        self, kind: str, payload: dict[str, Any], bridge: Any
+    ) -> tuple[int, dict[str, Any], Any]:
+        if self.meta is None or self.controller is None:
+            return 503, {"ok": False, "error_code": "sim_paused", "message": "Simulation not ready"}, None
+
+        if kind == "stop":
+            self.controller.stop()
+            return 200, {"ok": True, "error_code": None, "status_note": "Stopped"}, None
+
+        if kind == "reset":
+            if bool(payload.get("defaults", False)):
+                self.seed = 0
+                self.enable_barrier = False
+                self.bar_scale = 1.0
+                self.cyl_scale = 1.0
+            else:
+                if "seed" in payload and payload["seed"] is not None:
+                    self.seed = max(0, int(payload["seed"]))
+                if "barrier" in payload and payload["barrier"] is not None:
+                    bval = payload["barrier"]
+                    if isinstance(bval, bool):
+                        self.enable_barrier = bval
+                    else:
+                        self.enable_barrier = str(bval).lower() in ("on", "true", "1", "yes")
+                if "bar_scale" in payload and payload["bar_scale"] is not None:
+                    self.bar_scale = float(np.clip(float(payload["bar_scale"]), 0.75, 1.35))
+                if "cyl_scale" in payload and payload["cyl_scale"] is not None:
+                    self.cyl_scale = float(np.clip(float(payload["cyl_scale"]), 0.75, 1.35))
+            self._config_revision += 1
+            self.randomize_requested = True
+            self._force_preview = True
+            reset_evt = bridge.begin_reset_wait()
+            self.handle.reload()
+            return 200, {"ok": True, "error_code": None, "status_note": "Resetting"}, reset_evt
+
+        if kind == "nudge":
+            self._pending_nudge = True
+            return 200, {"ok": True, "error_code": None, "status_note": "Nudged"}, None
+
+        if self.controller.is_busy():
+            return (
+                409,
+                {
+                    "ok": False,
+                    "error_code": "busy",
+                    "message": f"Robot is busy ({self.controller.fsm_state})",
+                },
+                None,
+            )
+
+        init_seq = int(self.controller.action_seq)
+        if kind == "move_ee":
+            yaw_raw = payload.get("jaw_yaw")
+            ok, err, note = self.controller.start_move_ee(
+                float(payload["x"]),
+                float(payload["y"]),
+                float(payload["z"]),
+                jaw_yaw_deg=None if yaw_raw is None else float(yaw_raw),
+                pitch=str(payload.get("pitch", "auto")),  # type: ignore[arg-type]
+            )
+        elif kind == "pick_at":
+            yaw_raw = payload.get("jaw_yaw")
+            ok, err, note = self.controller.start_pick_at(
+                float(payload["x"]),
+                float(payload["y"]),
+                z_grasp=float(payload.get("z_grasp", 0.014)),
+                jaw_yaw_deg=None if yaw_raw is None else float(yaw_raw),
+            )
+        elif kind == "place_at":
+            ok, err, note = self.controller.start_place_at(
+                float(payload["x"]),
+                float(payload["y"]),
+                z_drop=float(payload.get("z_drop", 0.032)),
+            )
+        elif kind == "gripper":
+            ok, err, note = self.controller.start_gripper(float(payload["open_pct"]))
+        elif kind == "pick_named":
+            target = str(payload.get("target", "auto")).lower()
+            mode_map = {"bar": "pick_bar", "cyl": "pick_cyl", "auto": "pick_auto"}
+            if target not in mode_map:
+                return 400, {"ok": False, "error_code": "invalid_args", "message": f"Invalid target {target!r}"}, None
+            self.controller.start_pick(mode_map[target])  # type: ignore[arg-type]
+            ok, err, note = True, None, self.controller.status_note
+        else:
+            return 400, {"ok": False, "error_code": "invalid_args", "message": f"Unknown action {kind!r}"}, None
+
+        status = 200 if ok else 400
+        return (
+            status,
+            {"ok": ok, "error_code": err, "status_note": note, "initial_action_seq": init_seq},
+            None,
+        )
+
     @messages.handler
     def on_pre_step(self, event: messages.PreStepEvent) -> None:
         if self.meta is None or self.controller is None:
             return
+        self._ensure_bridge()
+        if self._bridge is not None:
+            self._bridge.mark_sim_tick(float(event.data.time))
+            self._bridge.drain_pre_step(self)
         if self._pending_nudge:
             self._pending_nudge = False
             self._apply_nudge(event.model, event.data)
@@ -250,6 +431,9 @@ class SimPlugin(plugin.SimPlugin):
         self._step_count += 1
         if self.meta is None or self.controller is None:
             return
+        if self._bridge is not None:
+            self._bridge.mark_sim_tick(float(event.data.time))
+            self._bridge.drain_post_step(self, event.model, event.data)
         run_vision_tick = self._step_count % 40 == 0
         if not run_vision_tick and not self._force_preview:
             return
@@ -349,11 +533,18 @@ class SimPlugin(plugin.SimPlugin):
                 axis_uv=det_prev.axis_uv,
                 err_history_xy=tuple(self.controller.err_history_xy[-60:]),
                 err_history_yaw=tuple(self.controller.err_history_yaw[-60:]),
+                seed=int(self.seed),
+                bar_scale=float(self.bar_scale),
+                cyl_scale=float(self.cyl_scale),
+                enable_barrier=bool(self.enable_barrier),
+                config_revision=int(self._config_revision),
             )
         )
 
     @messages.handler
     def on_exit(self, event: messages.ExitEvent) -> bool:
         del event
+        ab.shutdown_bridge()
+        self._bridge = None
         self._close_renderers()
         return False
