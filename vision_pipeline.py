@@ -324,3 +324,122 @@ def annotate_camera_frame(rgb: np.ndarray, det: VisionDetection) -> np.ndarray:
             cv2.arrowedLine(out, p0, p1, (255, 110, 220), 2, tipLength=0.25)
 
     return out
+
+
+def _project_polyline(
+    calib: CameraCalib, pts_world: np.ndarray, img_w: int, img_h: int
+) -> list[tuple[int, int]]:
+    pts: list[tuple[int, int]] = []
+    limit = 4.0 * float(max(img_w, img_h, 64))
+    for pt in pts_world:
+        uv = _project_world_point(calib, pt)
+        if uv is None or abs(uv[0]) > limit or abs(uv[1]) > limit:
+            continue
+        pts.append((int(round(uv[0])), int(round(uv[1]))))
+    return pts
+
+
+def _draw_world_segment(
+    out: np.ndarray,
+    calib: CameraCalib,
+    p_start: np.ndarray,
+    p_end: np.ndarray,
+    color: tuple[int, int, int],
+    thickness: int,
+) -> tuple[int, int] | None:
+    h, w = out.shape[:2]
+    ts = np.linspace(0.0, 1.0, 17, dtype=np.float64)[:, None]
+    pts_w = (1.0 - ts) * p_start[None, :] + ts * p_end[None, :]
+    pts_px = _project_polyline(calib, pts_w, w, h)
+    if len(pts_px) < 2:
+        return None
+    for idx in range(len(pts_px) - 1):
+        cv2.line(out, pts_px[idx], pts_px[idx + 1], color, thickness, cv2.LINE_AA)
+    return pts_px[0]
+
+
+def draw_world_xy_grid(
+    rgb: np.ndarray,
+    calib: CameraCalib,
+    *,
+    z_plane_m: float = 0.0,
+    x_range: tuple[float, float] = (0.10, 0.28),
+    y_range: tuple[float, float] = (-0.22, 0.14),
+    step_m: float = 0.02,
+    major_every: int = 2,
+) -> np.ndarray:
+    """Projects a calibrated metric (X, Y) tabletop grid and tray outline onto an RGB copy."""
+    out = np.asarray(rgb, dtype=np.uint8).copy()
+    h, w = out.shape[:2]
+    step = max(float(step_m), 1e-3)
+    x0, x1 = float(x_range[0]), float(x_range[1])
+    y0, y1 = float(y_range[0]), float(y_range[1])
+    z = float(z_plane_m)
+
+    n_x = int(round((x1 - x0) / step))
+    for i in range(n_x + 1):
+        xv = x0 + i * step
+        is_major = (i % max(1, major_every)) == 0
+        col = (35, 165, 220) if is_major else (130, 175, 195)
+        thick = 2 if is_major else 1
+        p0 = _draw_world_segment(
+            out,
+            calib,
+            np.array([xv, y0, z], dtype=np.float64),
+            np.array([xv, y1, z], dtype=np.float64),
+            col,
+            thick,
+        )
+        if is_major and p0 is not None and 4 <= p0[0] < w - 36 and 12 <= p0[1] < h - 4:
+            cv2.putText(
+                out,
+                f"X{xv:.2f}",
+                (p0[0] + 2, p0[1] - 3),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.35,
+                (15, 95, 165),
+                1,
+                cv2.LINE_AA,
+            )
+
+    n_y = int(round((y1 - y0) / step))
+    for j in range(n_y + 1):
+        yv = y0 + j * step
+        is_major = (j % max(1, major_every)) == 0
+        col = (35, 165, 220) if is_major else (130, 175, 195)
+        thick = 2 if is_major else 1
+        p0 = _draw_world_segment(
+            out,
+            calib,
+            np.array([x0, yv, z], dtype=np.float64),
+            np.array([x1, yv, z], dtype=np.float64),
+            col,
+            thick,
+        )
+        if is_major and p0 is not None and 4 <= p0[0] < w - 40 and 12 <= p0[1] < h - 4:
+            cv2.putText(
+                out,
+                f"Y{yv:+.2f}",
+                (max(2, p0[0] - 38), p0[1] + 10),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.35,
+                (15, 95, 165),
+                1,
+                cv2.LINE_AA,
+            )
+
+    # Static sorting tray footprint (known fixed geometry)
+    tx, ty = sb.TRAY_CENTER_XY
+    half = 0.063
+    corners = [
+        np.array([tx - half, ty - half, z], dtype=np.float64),
+        np.array([tx + half, ty - half, z], dtype=np.float64),
+        np.array([tx + half, ty + half, z], dtype=np.float64),
+        np.array([tx - half, ty + half, z], dtype=np.float64),
+    ]
+    for k in range(4):
+        _draw_world_segment(
+            out, calib, corners[k], corners[(k + 1) % 4], (240, 190, 40), 2
+        )
+
+    return out

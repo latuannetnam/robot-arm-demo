@@ -1,4 +1,5 @@
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -30,11 +31,34 @@ def test_viewer_plugin_caches_telemetry():
     assert plug.active_cam == "wrist_cam"
 
 
+def test_viewer_plugin_syncs_scene_config_on_revision_bump():
+    plug = vp.ViewerPlugin()
+    snap1 = user_messages.VisionTelemetrySnapshot(
+        seed=4,
+        bar_scale=1.2,
+        cyl_scale=0.9,
+        enable_barrier=True,
+        config_revision=2,
+    )
+    plug.on_telemetry(snap1)
+    assert plug.seed == 4
+    assert abs(plug.bar_scale - 1.2) < 1e-6
+    assert abs(plug.cyl_scale - 0.9) < 1e-6
+    assert plug.enable_barrier is True
+
+    # Local slider edit not overwritten while revision stays unchanged
+    plug.seed = 5
+    plug.on_telemetry(snap1)
+    assert plug.seed == 5
+
+
 def test_headless_studiod_smoke(tmp_path):
     workspace = pathlib.Path(__file__).resolve().parent.parent
     studiod = pathlib.Path(
         r"C:\Users\latuan\.gemini\config\plugins\robotics\skills\mujoco-studio-sidecar\scripts\studiod.py"
     )
+    env = os.environ.copy()
+    env["SO101_DISABLE_BRIDGE"] = "1"
     proc = subprocess.run(
         [
             sys.executable,
@@ -45,6 +69,7 @@ def test_headless_studiod_smoke(tmp_path):
             "--headless_test_steps=45",
             "--no-scaffold",
         ],
+        env=env,
         capture_output=True,
         text=True,
         timeout=60,

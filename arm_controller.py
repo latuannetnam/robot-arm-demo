@@ -258,6 +258,30 @@ class VisualServoController:
         self._desired_close_yaw: float | None = None
         self._descend_stage: str = ""
         self._place_stage: str = ""
+        self.action_seq: int = 0
+        self.last_action_ok: bool = True
+        self.last_error_code: str | None = None
+        self._action_mode: str = ""
+        self._target_grasp_z: float = 0.014
+        self._gripper_start_cmd: float = sb.GRIPPER_OPEN_CMD
+        self._gripper_goal_cmd: float = sb.GRIPPER_OPEN_CMD
+        self._gripper_ticks: int = 0
+
+    def has_pending_trajectory(self) -> bool:
+        """Returns True while joint waypoints remain in the execution queue."""
+        return bool(self._traj)
+
+    def is_busy(self) -> bool:
+        """Returns True if an active state or queued trajectory is still running."""
+        return self.fsm_state != "IDLE" or bool(self._traj)
+
+    def _finish_action(
+        self, ok: bool, error_code: str | None, note: str
+    ) -> None:
+        self.action_seq += 1
+        self.last_action_ok = bool(ok)
+        self.last_error_code = error_code
+        self.status_note = note
 
     def _compute_nominal_hover_distance(self) -> float:
         cal0 = vp.compute_camera_calib(
@@ -402,7 +426,7 @@ class VisualServoController:
             self._queue.clear()
             self._traj.clear()
             self.fsm_state = "IDLE"
-            self.status_note = "Safe return path planning failed"
+            self._finish_action(False, "planning_failed", "Safe return path planning failed")
             return False
 
         self._traj.clear()
@@ -448,6 +472,7 @@ class VisualServoController:
     def start_pick(
         self, mode: Literal["pick_auto", "pick_bar", "pick_cyl"]
     ) -> None:
+        self._action_mode = "pick_named"
         if mode == "pick_auto":
             self._queue = ["target_bar", "target_cyl"]
         elif mode == "pick_bar":
@@ -458,11 +483,284 @@ class VisualServoController:
             raise ValueError(f"Unsupported pick mode {mode!r}")
         self._start_next_target()
 
+    def _validate_pose_and_solve_ik(
+        self,
+        pos_world: Sequence[float],
+        *,
+        check_table_box: bool,
+        approach_dir: Sequence[float] | None,
+        jaw_yaw_deg: float | None,
+        q_seed: np.ndarray | None = None,
+        q_posture: np.ndarray | None = None,
+    ) -> tuple[np.ndarray | None, str | None, str]:
+        x, y, z = float(pos_world[0]), float(pos_world[1]), float(pos_world[2])
+        r = float(np.hypot(x, y))
+        if not (0.13 <= r <= 0.28 and 0.010 <= z <= 0.180):
+            return None, "workspace_out_of_bounds", f"Pose ({x:.3f}, {y:.3f}, {z:.3f}) outside reach"
+        if check_table_box and not (0.10 <= x <= 0.27 and -0.22 <= y <= 0.14):
+            return None, "workspace_out_of_bounds", f"Pose ({x:.3f}, {y:.3f}) outside table bounds"
+
+        seed = self._q_cmd if q_seed is None else np.asarray(q_seed, dtype=np.float64)
+        posture = seed if q_posture is None else np.asarray(q_posture, dtype=np.float64)
+        yaw_rad = None if jaw_yaw_deg is None else float(np.deg2rad(jaw_yaw_deg))
+        q_sol = solve_so101_ik(
+            self.model,
+            self.fk_data,
+            self.meta,
+            [x, y, z],
+            q_seed=seed,
+            approach_dir_world=approach_dir,
+            jaw_yaw_rad=yaw_rad,
+            q_posture=posture,
+        )
+        p_act, r_act = self._ee_fk(q_sol)
+        if float(np.linalg.norm(p_act - np.array([x, y, z], dtype=np.float64))) >= 0.008:
+            return None, "ik_infeasible", f"IK cannot reach ({x:.3f}, {y:.3f}, {z:.3f})"
+        if approach_dir is not None:
+            a_des = np.asarray(approach_dir, dtype=np.float64)[:3]
+            a_des /= float(np.linalg.norm(a_des))
+            if float(np.dot(r_act @ self.meta.approach_axis_ee, a_des)) <= float(np.cos(0.15)):
+                return None, "ik_infeasible", f"IK pitch infeasible at ({x:.3f}, {y:.3f}, {z:.3f})"
+        return q_sol, None, "ok"
+
+    def start_move_ee(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        *,
+        jaw_yaw_deg: float | None = None,
+        pitch: Literal["auto", "down", "free"] = "auto",
+    ) -> tuple[bool, str | None, str]:
+        xf, yf, zf = float(x), float(y), float(z)
+        if jaw_yaw_deg is not None and (
+            pitch == "free" or (pitch == "auto" and zf > 0.088)
+        ):
+            msg = "--jaw-yaw requires pitch=down with z <= 0.088 m"
+            self._finish_action(False, "invalid_args", msg)
+            return False, "invalid_args", msg
+        if pitch not in ("auto", "down", "free"):
+            msg = f"Unsupported pitch mode {pitch!r}"
+            self._finish_action(False, "invalid_args", msg)
+            return False, "invalid_args", msg
+
+        use_down = (pitch == "down") or (pitch == "auto" and zf <= 0.088)
+        approach = (0.0, 0.0, -1.0) if use_down else None
+        q_goal, err_code, note = self._validate_pose_and_solve_ik(
+            [xf, yf, zf],
+            check_table_box=False,
+            approach_dir=approach,
+            jaw_yaw_deg=jaw_yaw_deg,
+        )
+        if q_goal is None:
+            self._finish_action(False, err_code, note)
+            return False, err_code, note
+
+        ee_pos, _ = self._ee_fk(self._q_cmd)
+        prefix_traj: np.ndarray | None = None
+        q_plan_start = self._q_cmd.copy()
+        if float(ee_pos[2]) < 0.09 and zf >= 0.09:
+            p_up = np.array([ee_pos[0], ee_pos[1], 0.115], dtype=np.float64)
+            prefix_traj = self._plan_linear_vertical(
+                self._q_cmd, p_up, None, approach_dir_world=None, num_steps=6, max_vel=0.6
+            )
+            q_plan_start = prefix_traj[-1].copy()
+
+        scene3d = build_obstacle_scene_in_base(
+            self.model, self.fk_data, self.meta, enable_barrier=self.enable_barrier
+        )
+        res = self.plan_safe_move(scene3d, q_plan_start, q_goal, max_vel=1.15)
+        if not res["solved"]:
+            self._finish_action(False, "planning_failed", "Move path planning failed")
+            return False, "planning_failed", "Move path planning failed"
+
+        self._queue.clear()
+        self._traj.clear()
+        if prefix_traj is not None:
+            for wp in prefix_traj:
+                self._traj.append(wp)
+        for wp in res["q_trajectory"]:
+            self._traj.append(wp)
+        self._action_mode = "move_ee"
+        self.fsm_state = "MOVE_EE"
+        self._settle_ticks = 0
+        self.status_note = f"Moving EE to ({xf:.3f}, {yf:.3f}, {zf:.3f})"
+        return True, None, self.status_note
+
+    def start_pick_at(
+        self,
+        x: float,
+        y: float,
+        *,
+        z_grasp: float = 0.014,
+        jaw_yaw_deg: float | None = None,
+    ) -> tuple[bool, str | None, str]:
+        xf, yf, zg = float(x), float(y), float(z_grasp)
+        z_hover = min(max(zg + 0.055, 0.068), 0.082)
+        eff_yaw_deg = (
+            float(jaw_yaw_deg)
+            if jaw_yaw_deg is not None
+            else (0.0 if self.enable_barrier else None)
+        )
+        q_hover, err_code, note = self._validate_pose_and_solve_ik(
+            [xf, yf, z_hover],
+            check_table_box=True,
+            approach_dir=(0.0, 0.0, -1.0),
+            jaw_yaw_deg=eff_yaw_deg,
+        )
+        if q_hover is None:
+            self._finish_action(False, err_code, note)
+            return False, err_code, note
+
+        q_grasp_chk, err_g, note_g = self._validate_pose_and_solve_ik(
+            [xf, yf, zg],
+            check_table_box=True,
+            approach_dir=(0.0, 0.0, -1.0),
+            jaw_yaw_deg=eff_yaw_deg,
+            q_seed=q_hover,
+            q_posture=q_hover,
+        )
+        if q_grasp_chk is None:
+            self._finish_action(False, err_g, note_g)
+            return False, err_g, note_g
+
+        ee_pos, _ = self._ee_fk(self._q_cmd)
+        prefix_traj: np.ndarray | None = None
+        q_plan_start = self._q_cmd.copy()
+        if float(ee_pos[2]) < 0.09:
+            p_up = np.array([ee_pos[0], ee_pos[1], 0.115], dtype=np.float64)
+            prefix_traj = self._plan_linear_vertical(
+                self._q_cmd, p_up, None, approach_dir_world=None, num_steps=6, max_vel=0.6
+            )
+            q_plan_start = prefix_traj[-1].copy()
+
+        scene3d = build_obstacle_scene_in_base(
+            self.model, self.fk_data, self.meta, enable_barrier=self.enable_barrier
+        )
+        res = self.plan_safe_move(scene3d, q_plan_start, q_hover, max_vel=1.15)
+        if not res["solved"]:
+            self._finish_action(False, "planning_failed", "Pick hover path planning failed")
+            return False, "planning_failed", "Pick hover path planning failed"
+
+        self._queue.clear()
+        self._traj.clear()
+        if prefix_traj is not None:
+            for wp in prefix_traj:
+                self._traj.append(wp)
+        for wp in res["q_trajectory"]:
+            self._traj.append(wp)
+        self._g_cmd = sb.GRIPPER_OPEN_CMD
+        self._action_mode = "pick_at"
+        self.current_target = ""
+        self._target_xy = np.array([xf, yf], dtype=np.float64)
+        self._target_grasp_z = zg
+        self._desired_close_yaw = (
+            None if eff_yaw_deg is None else float(np.deg2rad(eff_yaw_deg))
+        )
+        self.fsm_state = "MOVE_TO_HOVER"
+        self._settle_ticks = 0
+        self.status_note = f"Picking at ({xf:.3f}, {yf:.3f})"
+        return True, None, self.status_note
+
+    def start_place_at(
+        self,
+        x: float,
+        y: float,
+        *,
+        z_drop: float = 0.032,
+    ) -> tuple[bool, str | None, str]:
+        xf, yf, zd = float(x), float(y), float(z_drop)
+        _, err_d, note_d = self._validate_pose_and_solve_ik(
+            [xf, yf, zd],
+            check_table_box=True,
+            approach_dir=None,
+            jaw_yaw_deg=None,
+        )
+        if err_d is not None:
+            self._finish_action(False, err_d, note_d)
+            return False, err_d, note_d
+
+        ee_pos, r_ee = self._ee_fk(self._q_cmd)
+        is_down = float((r_ee @ self.meta.approach_axis_ee)[2]) < -0.5
+        prefix_traj: np.ndarray | None = None
+        q_plan_start = self._q_cmd.copy()
+        if float(ee_pos[2]) < 0.09:
+            p_up = np.array([ee_pos[0], ee_pos[1], 0.115], dtype=np.float64)
+            prefix_traj = self._plan_linear_vertical(
+                self._q_cmd, p_up, None, approach_dir_world=None, num_steps=6, max_vel=0.6
+            )
+            q_plan_start = prefix_traj[-1].copy()
+
+        if is_down:
+            posture_seed = q_plan_start
+        else:
+            pan_guess = float(np.clip(-np.arctan2(yf, max(xf, 1e-3)), self.meta.q_min[0], self.meta.q_max[0]))
+            posture_seed = solve_so101_ik(
+                self.model,
+                self.fk_data,
+                self.meta,
+                [xf, yf, 0.080],
+                q_seed=np.array([pan_guess, -0.25, 0.75, 1.05, 0.0], dtype=np.float64),
+                approach_dir_world=(0.0, 0.0, -1.0),
+                jaw_yaw_rad=0.0 if self.enable_barrier else None,
+            )
+
+        q_above = solve_so101_ik(
+            self.model,
+            self.fk_data,
+            self.meta,
+            np.array([xf, yf, 0.135], dtype=np.float64),
+            q_seed=posture_seed,
+            approach_dir_world=None,
+            q_posture=posture_seed,
+        )
+        scene3d = build_obstacle_scene_in_base(
+            self.model,
+            self.fk_data,
+            self.meta,
+            enable_barrier=self.enable_barrier,
+            held_clearance_z=0.025,
+        )
+        res = self.plan_safe_move(scene3d, q_plan_start, q_above, max_vel=1.1)
+        if not res["solved"]:
+            self._finish_action(False, "planning_failed", "Place path planning failed")
+            return False, "planning_failed", "Place path planning failed"
+
+        self._queue.clear()
+        self._traj.clear()
+        if prefix_traj is not None:
+            for wp in prefix_traj:
+                self._traj.append(wp)
+        for wp in res["q_trajectory"]:
+            self._traj.append(wp)
+        self._action_mode = "place_at"
+        self.current_target = ""
+        self._target_xy = np.array([xf, yf], dtype=np.float64)
+        self._target_grasp_z = zd
+        self.fsm_state = "LIFT_AND_PLACE"
+        self._place_stage = "moving_to_tray"
+        self._settle_ticks = 0
+        self.status_note = f"Placing at ({xf:.3f}, {yf:.3f})"
+        return True, None, self.status_note
+
+    def start_gripper(self, open_pct: float) -> tuple[bool, str | None, str]:
+        goal = float(np.clip(float(open_pct), 0.0, 100.0))
+        self._queue.clear()
+        self._traj.clear()
+        self._gripper_start_cmd = float(self._g_cmd)
+        self._gripper_goal_cmd = goal
+        self._gripper_ticks = 23
+        self._action_mode = "gripper"
+        self.fsm_state = "GRIPPER_WAIT"
+        self._settle_ticks = 0
+        self.status_note = f"Gripper -> {goal:.0f}%"
+        return True, None, self.status_note
+
     def _start_next_target(self) -> None:
         if not self._queue:
             self.fsm_state = "IDLE"
             self.current_target = ""
-            self.status_note = "Completed"
+            self._finish_action(True, None, "Completed")
             self._g_cmd = sb.GRIPPER_OPEN_CMD
             self._plan_return_to_look(self._q_cmd)
             return
@@ -484,7 +782,7 @@ class VisualServoController:
         self._queue.clear()
         self._traj.clear()
         self.fsm_state = "IDLE"
-        self.status_note = "Stopped"
+        self._finish_action(False, "stopped", "Stopped")
 
     def reset(self) -> None:
         self._queue.clear()
@@ -495,6 +793,9 @@ class VisualServoController:
         self.last_yaw_err_deg = 0.0
         self.last_anisotropy = 1.0
         self.servo_iter = 0
+        self.last_action_ok = True
+        self.last_error_code = None
+        self._action_mode = ""
         self.status_note = "Ready"
         self.err_history_xy = []
         self.err_history_yaw = []
@@ -518,7 +819,11 @@ class VisualServoController:
             if not self._traj and self._settle_ticks >= 2:
                 return self.meta.wrist_cam_name
             return None
-        if self.fsm_state == "DESCEND_AND_GRASP" and self._descend_stage == "descending":
+        if (
+            self.fsm_state == "DESCEND_AND_GRASP"
+            and self._descend_stage == "descending"
+            and self._action_mode in ("", "pick_named")
+        ):
             ee_pos, _ = self._ee_fk(self._q_cmd)
             if ee_pos[2] - self._target_top_z(self.current_target) >= 0.025:
                 return self.meta.wrist_cam_name
@@ -548,7 +853,11 @@ class VisualServoController:
     def _start_descend(self) -> None:
         self.fsm_state = "DESCEND_AND_GRASP"
         self._descend_stage = "descending"
-        z_grasp = self._grasp_z(self.current_target)
+        z_grasp = (
+            self._target_grasp_z
+            if self._action_mode == "pick_at"
+            else self._grasp_z(self.current_target)
+        )
         p_grasp = np.array(
             [self._target_xy[0], self._target_xy[1], z_grasp], dtype=np.float64
         )
@@ -563,7 +872,8 @@ class VisualServoController:
         self._traj.clear()
         for wp in traj:
             self._traj.append(wp)
-        self.status_note = f"Descending onto {self.current_target}"
+        label = self.current_target or "coordinates"
+        self.status_note = f"Descending onto {label}"
 
     def _start_lift_and_place(self) -> None:
         self.fsm_state = "LIFT_AND_PLACE"
@@ -581,7 +891,8 @@ class VisualServoController:
         self._traj.clear()
         for wp in traj:
             self._traj.append(wp)
-        self.status_note = f"Lifting {self.current_target}"
+        label = self.current_target or "object"
+        self.status_note = f"Lifting {label}"
 
     def step_vision(
         self,
@@ -591,6 +902,8 @@ class VisualServoController:
         gripper_cmd_meas: float,
     ) -> vp.VisionDetection | None:
         """Processes a camera image and updates the visual servoing state machine."""
+        if self._action_mode not in ("", "pick_named"):
+            return None
         target = self.current_target or "target_bar"
         z_plane = self._target_top_z(target)
         h_img, w_img = rgb.shape[:2]
@@ -624,7 +937,9 @@ class VisualServoController:
                 if self._coarse_miss >= 3:
                     self._queue.clear()
                     self.fsm_state = "IDLE"
-                    self.status_note = f"{target} not visible in overhead_cam"
+                    self._finish_action(
+                        False, "planning_failed", f"{target} not visible in overhead_cam"
+                    )
                 return det
 
             self._coarse_miss = 0
@@ -656,7 +971,9 @@ class VisualServoController:
                 self._queue.clear()
                 self._traj.clear()
                 self.fsm_state = "IDLE"
-                self.status_note = "Hover path planning failed"
+                self._finish_action(
+                    False, "planning_failed", "Hover path planning failed"
+                )
                 return det
             self._traj.clear()
             for wp in res["q_trajectory"]:
@@ -813,11 +1130,27 @@ class VisualServoController:
 
         self._settle_ticks += 1
 
-        if self.fsm_state == "MOVE_TO_HOVER" and self._settle_ticks >= 3:
-            self.fsm_state = "IBVS_ALIGN"
-            self.servo_iter = 0
-            self._converge_streak = 0
-            self.status_note = f"IBVS aligning {self.current_target}"
+        if self.fsm_state == "MOVE_EE" and self._settle_ticks >= 2:
+            self.fsm_state = "IDLE"
+            self._finish_action(True, None, "Arrived")
+        elif self.fsm_state == "GRIPPER_WAIT":
+            self._gripper_ticks -= 1
+            frac = min(1.0, max(0.0, (23 - self._gripper_ticks) / 15.0))
+            self._g_cmd = (
+                1.0 - frac
+            ) * self._gripper_start_cmd + frac * self._gripper_goal_cmd
+            if self._gripper_ticks <= 0:
+                self._g_cmd = self._gripper_goal_cmd
+                self.fsm_state = "IDLE"
+                self._finish_action(True, None, "Gripper updated")
+        elif self.fsm_state == "MOVE_TO_HOVER" and self._settle_ticks >= 3:
+            if self._action_mode == "pick_at":
+                self._start_descend()
+            else:
+                self.fsm_state = "IBVS_ALIGN"
+                self.servo_iter = 0
+                self._converge_streak = 0
+                self.status_note = f"IBVS aligning {self.current_target}"
         elif self.fsm_state == "RECOVER_RETRACT" and self._settle_ticks >= 3:
             self.fsm_state = "IBVS_ALIGN"
             self.status_note = "Retrying IBVS after retract"
@@ -837,7 +1170,10 @@ class VisualServoController:
                     if float(gripper_cmd_meas) < 8.0:
                         self._g_cmd = sb.GRIPPER_OPEN_CMD
                         self._prev_yaw = None
-                        if self._plan_return_to_look(q_arm_meas):
+                        if self._action_mode == "pick_at":
+                            self.fsm_state = "IDLE"
+                            self._finish_action(False, "grasp_slip", "Grasp slip detected")
+                        elif self._plan_return_to_look(q_arm_meas):
                             self.fsm_state = "LOCALIZE_COARSE"
                             self._settle_ticks = 0
                             self.status_note = "Grasp slip detected; re-localizing"
@@ -848,10 +1184,17 @@ class VisualServoController:
                 if float(gripper_cmd_meas) < 8.0:
                     self._g_cmd = sb.GRIPPER_OPEN_CMD
                     self._prev_yaw = None
-                    if self._plan_return_to_look(q_arm_meas):
+                    if self._action_mode == "pick_at":
+                        self.fsm_state = "IDLE"
+                        self._finish_action(False, "grasp_slip", "Grasp lost during lift")
+                    elif self._plan_return_to_look(q_arm_meas):
                         self.fsm_state = "LOCALIZE_COARSE"
                         self._settle_ticks = 0
                         self.status_note = "Grasp lost during lift; re-localizing"
+                    return self._q_cmd.copy(), float(self._g_cmd)
+                if self._action_mode == "pick_at":
+                    self.fsm_state = "IDLE"
+                    self._finish_action(True, None, "Picked object")
                     return self._q_cmd.copy(), float(self._g_cmd)
                 self._place_stage = "moving_to_tray"
                 dx, dy = self._tray_drop_xy(self.current_target)
@@ -877,7 +1220,9 @@ class VisualServoController:
                     self._queue.clear()
                     self._traj.clear()
                     self.fsm_state = "IDLE"
-                    self.status_note = "Tray path planning failed"
+                    self._finish_action(
+                        False, "planning_failed", "Tray path planning failed"
+                    )
                     return self._q_cmd.copy(), float(self._g_cmd)
                 self._traj.clear()
                 for wp in res["q_trajectory"]:
@@ -885,8 +1230,12 @@ class VisualServoController:
                 self.status_note = "Routing to sorting tray"
             elif self._place_stage == "moving_to_tray" and self._settle_ticks >= 2:
                 self._place_stage = "lowering"
-                dx, dy = self._tray_drop_xy(self.current_target)
-                z_drop = 0.004 + self._grasp_z(self.current_target) + 0.014
+                if self._action_mode == "place_at":
+                    dx, dy = float(self._target_xy[0]), float(self._target_xy[1])
+                    z_drop = float(self._target_grasp_z)
+                else:
+                    dx, dy = self._tray_drop_xy(self.current_target)
+                    z_drop = 0.004 + self._grasp_z(self.current_target) + 0.014
                 p_drop = np.array([dx, dy, z_drop], dtype=np.float64)
                 traj = self._plan_linear_vertical(
                     q_arm_meas,
@@ -899,7 +1248,7 @@ class VisualServoController:
                 self._traj.clear()
                 for wp in traj:
                     self._traj.append(wp)
-                self.status_note = "Lowering into tray"
+                self.status_note = "Lowering object"
             elif self._place_stage == "lowering" and self._settle_ticks >= 2:
                 self._place_stage = "releasing"
                 self._g_cmd = sb.GRIPPER_OPEN_CMD
@@ -909,7 +1258,10 @@ class VisualServoController:
                 self._hold_ticks -= 1
                 if self._hold_ticks <= 0:
                     self._place_stage = "retracting"
-                    dx, dy = self._tray_drop_xy(self.current_target)
+                    if self._action_mode == "place_at":
+                        dx, dy = float(self._target_xy[0]), float(self._target_xy[1])
+                    else:
+                        dx, dy = self._tray_drop_xy(self.current_target)
                     p_up = np.array([dx, dy, 0.135], dtype=np.float64)
                     traj = self._plan_linear_vertical(
                         q_arm_meas,
@@ -922,8 +1274,12 @@ class VisualServoController:
                     self._traj.clear()
                     for wp in traj:
                         self._traj.append(wp)
-                    self.status_note = "Retracting from tray"
+                    self.status_note = "Retracting arm"
             elif self._place_stage == "retracting" and self._settle_ticks >= 2:
-                self._start_next_target()
+                if self._action_mode == "place_at":
+                    self.fsm_state = "IDLE"
+                    self._finish_action(True, None, "Placed object")
+                else:
+                    self._start_next_target()
 
         return self._q_cmd.copy(), float(self._g_cmd)

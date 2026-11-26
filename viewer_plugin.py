@@ -34,6 +34,7 @@ class ViewerPlugin(plugin.ViewerPlugin):
     )
     _cam_tex_id: int = 0
     _last_uploaded_snap_id: int = 0
+    _last_config_revision: int = 0
 
     @messages.handler
     def on_telemetry(
@@ -45,6 +46,12 @@ class ViewerPlugin(plugin.ViewerPlugin):
             "wrist_cam",
         ):
             self.active_cam = snapshot.active_cam
+        if snapshot.config_revision != self._last_config_revision:
+            self._last_config_revision = int(snapshot.config_revision)
+            self.seed = int(snapshot.seed)
+            self.bar_scale = float(snapshot.bar_scale)
+            self.cyl_scale = float(snapshot.cyl_scale)
+            self.enable_barrier = bool(snapshot.enable_barrier)
 
     @messages.handler
     def on_update(self, event: messages.UpdateEvent) -> None:

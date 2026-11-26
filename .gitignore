@@ -2,4 +2,5 @@ __pycache__/
 .pytest_cache/
 *.pyc
 .superpowers/
+.agent_captures/
 scene.xml
