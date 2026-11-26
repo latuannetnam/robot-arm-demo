@@ -319,6 +319,7 @@ class SimPlugin(plugin.SimPlugin):
             return 200, {"ok": True, "error_code": None, "status_note": "Stopped"}, None
 
         if kind == "reset":
+            self.controller.stop()
             if bool(payload.get("defaults", False)):
                 self.seed = 0
                 self.enable_barrier = False
@@ -391,7 +392,9 @@ class SimPlugin(plugin.SimPlugin):
             if target not in mode_map:
                 return 400, {"ok": False, "error_code": "invalid_args", "message": f"Invalid target {target!r}"}, None
             self.controller.start_pick(mode_map[target])  # type: ignore[arg-type]
-            ok, err, note = True, None, self.controller.status_note
+            ok = bool(self.controller.is_busy() or self.controller.last_action_ok)
+            err = None if self.controller.is_busy() else self.controller.last_error_code
+            note = self.controller.status_note
         else:
             return 400, {"ok": False, "error_code": "invalid_args", "message": f"Unknown action {kind!r}"}, None
 

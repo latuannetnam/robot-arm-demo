@@ -819,7 +819,11 @@ class VisualServoController:
             if not self._traj and self._settle_ticks >= 2:
                 return self.meta.wrist_cam_name
             return None
-        if self.fsm_state == "DESCEND_AND_GRASP" and self._descend_stage == "descending":
+        if (
+            self.fsm_state == "DESCEND_AND_GRASP"
+            and self._descend_stage == "descending"
+            and self._action_mode in ("", "pick_named")
+        ):
             ee_pos, _ = self._ee_fk(self._q_cmd)
             if ee_pos[2] - self._target_top_z(self.current_target) >= 0.025:
                 return self.meta.wrist_cam_name
@@ -898,6 +902,8 @@ class VisualServoController:
         gripper_cmd_meas: float,
     ) -> vp.VisionDetection | None:
         """Processes a camera image and updates the visual servoing state machine."""
+        if self._action_mode not in ("", "pick_named"):
+            return None
         target = self.current_target or "target_bar"
         z_plane = self._target_top_z(target)
         h_img, w_img = rgb.shape[:2]

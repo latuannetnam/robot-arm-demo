@@ -48,7 +48,7 @@ def _http_json(port: int, method: str, path: str, body: dict | None = None):
         f"http://127.0.0.1:{port}{path}", data=raw, headers=headers, method=method
     )
     try:
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with urllib.request.urlopen(req, timeout=15.0) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         return exc.code, json.loads(exc.read().decode("utf-8"))
@@ -90,6 +90,9 @@ def _setup_plugin_and_pump(monkeypatch, port: int = 0):
 
     t = threading.Thread(target=_pump, daemon=True)
     t.start()
+    deadline = time.monotonic() + 8.0
+    while plug._step_count < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
     return plug, handle, srv, stop_evt, t
 
 
@@ -233,5 +236,95 @@ def test_bridge_reset_preserves_omitted_flags_unless_defaults_and_bumps_revision
         finally:
             stop_evt.set()
             thread.join(timeout=2.0)
+    finally:
+        ab.shutdown_bridge(srv.port)
+
+
+def test_wait_idle_cpu_grace_paused_and_reset_interrupt(monkeypatch):
+    srv = ab.ensure_bridge(port=0)
+    assert srv is not None
+    try:
+        monkeypatch.setenv("SO101_DISABLE_BRIDGE", "0")
+        plug = sp.SimPlugin()
+        handle = _MockHandle()
+        handle.plugin = plug
+        plug.handle = handle
+        plug.on_load_model(mj_messages.LoadModelEvent(path=""))
+        assert handle.model is not None and handle.data is not None
+        srv.attach_plugin(plug)
+        plug._bridge = srv  # type: ignore[attr-defined]
+        plug.on_post_model(
+            mj_messages.PostModelEvent(model=handle.model, data=handle.data, path="")
+        )
+
+        stop_evt = threading.Event()
+        pause_sim = threading.Event()
+
+        def _pump():
+            try:
+                while not stop_evt.is_set():
+                    if not pause_sim.is_set():
+                        plug.on_pre_step(
+                            mj_messages.PreStepEvent(model=handle.model, data=handle.data)
+                        )
+                        mujoco.mj_step(handle.model, handle.data)
+                        plug.on_post_step(
+                            mj_messages.PostStepEvent(model=handle.model, data=handle.data)
+                        )
+                    time.sleep(0.005)
+            finally:
+                plug.on_exit(mj_messages.ExitEvent())
+
+        t = threading.Thread(target=_pump, daemon=True)
+        t.start()
+        try:
+            time.sleep(0.05)
+            # 1) When paused continuously past max_stale_s, even short wait --timeout 1.5
+            # must return 503 sim_paused rather than 408 timeout.
+            pause_sim.set()
+            srv._last_sim_tick = time.monotonic() - 1.5
+            c_p, d_p = _http_json(
+                srv.port, "POST", "/command", {"action": "wait", "timeout": 1.5}
+            )
+            assert c_p == 503 and d_p["error_code"] == "sim_paused"
+
+            # 2) Verify _wait_idle tolerates transient >1.25s pause (<2s) and finishes 200
+            srv._last_sim_tick = time.monotonic() - 1.4
+
+            def _unpause_and_finish():
+                time.sleep(0.45)
+                assert plug.controller is not None
+                plug.controller.action_seq += 1
+                plug.controller.fsm_state = "IDLE"
+                pause_sim.clear()
+
+            assert plug.controller is not None
+            plug.controller.fsm_state = "MOVE_EE"
+            init_seq = int(plug.controller.action_seq)
+            threading.Thread(target=_unpause_and_finish, daemon=True).start()
+            c_ok, d_ok = srv._wait_idle(timeout_s=5.0, initial_seq=init_seq)
+            assert c_ok == 200 and d_ok["ok"] is True
+
+            # 3) Concurrent reset while waiting aborts immediately with stopped instead of hanging
+            plug.controller.action_seq = 5
+            plug.controller.fsm_state = "MOVE_EE"
+            plug.controller._traj.extend([plug.controller._q_cmd.copy()] * 300)
+            init_epoch = int(srv._reset_epoch)
+
+            def _trigger_reset():
+                time.sleep(0.15)
+                _http_json(srv.port, "POST", "/command", {"action": "reset"})
+
+            threading.Thread(target=_trigger_reset, daemon=True).start()
+            t0 = time.monotonic()
+            c_rst, d_rst = srv._wait_idle(
+                timeout_s=20.0, initial_seq=5, initial_epoch=init_epoch
+            )
+            elapsed = time.monotonic() - t0
+            assert c_rst != 408 and d_rst["error_code"] == "stopped"
+            assert elapsed < 4.0
+        finally:
+            stop_evt.set()
+            t.join(timeout=2.0)
     finally:
         ab.shutdown_bridge(srv.port)

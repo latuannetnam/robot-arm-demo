@@ -77,6 +77,7 @@ class AgentBridgeServer:
         self._cmd_queue: queue.Queue[_QueuedRequest] = queue.Queue()
         self._obs_queue: queue.Queue[_QueuedRequest] = queue.Queue()
         self._reset_wait_event: threading.Event | None = None
+        self._reset_epoch: int = 0
         self._running = False
 
         bridge = self
@@ -183,6 +184,7 @@ class AgentBridgeServer:
     def begin_reset_wait(self) -> threading.Event:
         evt = threading.Event()
         with self._plugin_lock:
+            self._reset_epoch += 1
             self._reset_wait_event = evt
         return evt
 
@@ -272,6 +274,11 @@ class AgentBridgeServer:
         self._obs_queue.put(req)
         if not req.event.wait(timeout=2.5):
             return self._paused_error()
+        if req.http_status == 200:
+            res = dict(req.result)
+            with self._plugin_lock:
+                res["reset_epoch"] = self._reset_epoch
+            return 200, res
         return req.http_status, req.result
 
     def handle_observe(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -299,20 +306,40 @@ class AgentBridgeServer:
         return 200, res
 
     def _wait_idle(
-        self, timeout_s: float, initial_seq: int | None = None
+        self,
+        timeout_s: float,
+        initial_seq: int | None = None,
+        initial_epoch: int | None = None,
     ) -> tuple[int, dict[str, Any]]:
         deadline = time.monotonic() + max(0.1, float(timeout_s))
         paused_streak = 0
+        last_paused: tuple[int, dict[str, Any]] | None = None
         while time.monotonic() < deadline:
             code, st = self.handle_status()
             if code != 200:
-                if st.get("error_code") == "sim_paused" and paused_streak == 0:
-                    paused_streak += 1
-                    time.sleep(0.25)
-                    continue
+                if st.get("error_code") == "sim_paused":
+                    last_paused = (code, st)
+                    if paused_streak < 8 and time.monotonic() + 0.25 < deadline:
+                        paused_streak += 1
+                        time.sleep(0.25)
+                        continue
                 return code, st
             paused_streak = 0
-            seq_advanced = initial_seq is None or int(st.get("action_seq", 0)) > initial_seq
+            last_paused = None
+            cur_epoch = int(st.get("reset_epoch", 0))
+            cur_seq = int(st.get("action_seq", 0))
+            if (initial_epoch is not None and cur_epoch != initial_epoch) or (
+                initial_seq is not None and cur_seq < initial_seq
+            ):
+                return (
+                    409,
+                    {
+                        "ok": False,
+                        "error_code": "stopped",
+                        "message": "Scene was reset while waiting for action",
+                    },
+                )
+            seq_advanced = initial_seq is None or cur_seq > initial_seq
             if not st.get("is_busy", False) and seq_advanced:
                 ok = bool(st.get("last_action_ok", True))
                 err = st.get("last_error_code")
@@ -321,6 +348,8 @@ class AgentBridgeServer:
                 res["error_code"] = err
                 return (200 if ok else 422), res
             time.sleep(0.04)
+        if last_paused is not None:
+            return last_paused
         return (
             408,
             {
@@ -347,9 +376,11 @@ class AgentBridgeServer:
             timeout_s = float(body.get("timeout", 30.0))
             return self._wait_idle(timeout_s=timeout_s, initial_seq=None)
 
+        with self._plugin_lock:
+            init_epoch = self._reset_epoch
         req = _QueuedRequest(action, body)
         self._cmd_queue.put(req)
-        if not req.event.wait(timeout=3.0):
+        if not req.event.wait(timeout=5.0):
             return self._paused_error()
 
         if req.reset_done_event is not None:
@@ -385,6 +416,7 @@ class AgentBridgeServer:
             return self._wait_idle(
                 timeout_s=timeout_s,
                 initial_seq=None if init_seq is None else int(init_seq),
+                initial_epoch=init_epoch,
             )
         return req.http_status, req.result
 

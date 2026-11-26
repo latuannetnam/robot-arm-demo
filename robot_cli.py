@@ -160,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
                     "wait": bool(args.wait),
                     "timeout": float(args.timeout),
                 }
-                http_timeout = max(15.0, float(args.timeout) + 5.0)
+                http_timeout = max(20.0, float(args.timeout) + 15.0)
             elif cmd == "pick-at":
                 payload = {
                     "action": "pick_at",
@@ -171,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
                     "wait": bool(args.wait),
                     "timeout": float(args.timeout),
                 }
-                http_timeout = max(15.0, float(args.timeout) + 5.0)
+                http_timeout = max(20.0, float(args.timeout) + 15.0)
             elif cmd == "place-at":
                 payload = {
                     "action": "place_at",
@@ -181,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
                     "wait": bool(args.wait),
                     "timeout": float(args.timeout),
                 }
-                http_timeout = max(15.0, float(args.timeout) + 5.0)
+                http_timeout = max(20.0, float(args.timeout) + 15.0)
             elif cmd == "gripper":
                 payload = {
                     "action": "gripper",
@@ -189,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
                     "wait": bool(args.wait),
                     "timeout": float(args.timeout),
                 }
-                http_timeout = max(15.0, float(args.timeout) + 5.0)
+                http_timeout = max(20.0, float(args.timeout) + 15.0)
             elif cmd == "pick-named":
                 payload = {
                     "action": "pick_named",
@@ -197,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
                     "wait": bool(args.wait),
                     "timeout": float(args.timeout),
                 }
-                http_timeout = max(15.0, float(args.timeout) + 5.0)
+                http_timeout = max(20.0, float(args.timeout) + 15.0)
             elif cmd == "nudge":
                 payload = {"action": "nudge"}
             elif cmd == "reset":
@@ -214,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
                 payload = {"action": "stop"}
             elif cmd == "wait":
                 payload = {"action": "wait", "timeout": float(args.timeout)}
-                http_timeout = max(15.0, float(args.timeout) + 5.0)
+                http_timeout = max(20.0, float(args.timeout) + 15.0)
             else:
                 _print_json(
                     {"ok": False, "error_code": "invalid_args", "message": f"Unknown command {cmd}"},

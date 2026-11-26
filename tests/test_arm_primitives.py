@@ -142,3 +142,48 @@ def test_pick_named_is_busy_until_return_to_look_drains():
     _run_until_idle(model, data, meta, ctrl, max_steps=4000)
     assert ctrl.has_pending_trajectory() is False
     assert ctrl.is_busy() is False
+
+
+def test_pick_at_is_not_hijacked_by_vision_ticks_during_descent():
+    model, data, meta, ctrl = _init_sim(seed=0, enable_barrier=True)
+    cyl_pos = data.body("target_cyl").xpos.copy()
+    ok, err, _ = ctrl.start_pick_at(float(cyl_pos[0]), float(cyl_pos[1]), z_grasp=0.014)
+    assert ok and err is None
+
+    # Even in DESCEND_AND_GRASP with descending stage, pick_at must NOT request wrist_cam
+    # or get hijacked into IBVS_ALIGN chasing target_bar.
+    ren = mujoco.Renderer(model, height=240, width=320)
+    try:
+        for step in range(4500):
+            if step % 10 == 0:
+                q_m = data.qpos[list(meta.arm_qpos_indices)].copy()
+                g_m = sb.gripper_qpos_to_cmd(
+                    meta, float(data.joint(meta.gripper_joint_name).qpos[0])
+                )
+                q_c, g_c = ctrl.step_control(q_m, g_m, dt_s=0.02)
+                for i, aname in enumerate(meta.arm_actuator_names):
+                    data.actuator(aname).ctrl = float(q_c[i])
+                data.actuator(meta.gripper_actuator_name).ctrl = sb.gripper_cmd_to_ctrl(
+                    meta, g_c
+                )
+            mujoco.mj_step(model, data)
+            if step % 40 == 0 and ctrl.fsm_state == "DESCEND_AND_GRASP":
+                assert ctrl.needs_camera_frame() is None
+                # Even if an external caller passes a wrist_cam frame while descending in pick_at,
+                # step_vision must never switch fsm_state to IBVS_ALIGN.
+                ren.update_scene(data, camera=meta.wrist_cam_name)
+                rgb = ren.render().copy()
+                q_m = data.qpos[list(meta.arm_qpos_indices)].copy()
+                g_m = sb.gripper_qpos_to_cmd(
+                    meta, float(data.joint(meta.gripper_joint_name).qpos[0])
+                )
+                ctrl.step_vision(meta.wrist_cam_name, rgb, q_m, g_m)
+                assert ctrl.fsm_state != "IBVS_ALIGN"
+                assert ctrl.current_target == ""
+            if step >= 20 and not ctrl.is_busy():
+                break
+    finally:
+        ren.close()
+
+    assert ctrl.last_action_ok is True
+    assert data.body("target_cyl").xpos[2] > 0.08

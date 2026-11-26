@@ -2,10 +2,16 @@ from pathlib import Path
 import numpy as np
 import mujoco
 from mujoco.studio import messages as mj_messages
+import pytest
 
 import messages as user_messages
 import scene_builder as sb
 import sim_plugin as sp
+
+
+@pytest.fixture(autouse=True)
+def _disable_bridge_for_unit_tests(monkeypatch):
+    monkeypatch.setenv("SO101_DISABLE_BRIDGE", "1")
 
 
 class _MockHandle:
@@ -188,4 +194,26 @@ def test_default_overhead_cam_and_instant_switch_preview():
     ]
     assert len(tels) == 2
     assert tels[-1].active_cam == "wrist_cam"
+    assert plug.on_exit(mj_messages.ExitEvent()) is False
+
+
+def test_pick_named_nowait_reports_planning_failure(monkeypatch):
+    plug, handle = _bind_plugin()
+    plug.on_load_model(mj_messages.LoadModelEvent(path=""))
+    model, data = handle.model, handle.data
+    assert model is not None and data is not None
+    plug.on_post_model(mj_messages.PostModelEvent(model=model, data=data, path=""))
+    assert plug.controller is not None
+
+    monkeypatch.setattr(
+        plug.controller,
+        "plan_safe_move",
+        lambda *a, **kw: {"solved": False, "waypoints": np.empty((0, 5)), "q_trajectory": np.empty((0, 5))},
+    )
+    status, res, _ = plug.execute_bridge_command(
+        "pick_named", {"target": "bar", "wait": False}, bridge=None
+    )
+    assert status == 400
+    assert res["ok"] is False
+    assert res["error_code"] == "planning_failed"
     assert plug.on_exit(mj_messages.ExitEvent()) is False
