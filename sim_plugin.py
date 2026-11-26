@@ -304,7 +304,12 @@ class SimPlugin(plugin.SimPlugin):
                 cal = vp.compute_camera_calib(
                     model, self.controller.fk_data, self.meta, cam_name, q_meas, g_meas, w, h
                 )
-                rgb = vp.draw_world_xy_grid(rgb, cal, z_plane_m=grid_z)
+                rgb = vp.draw_world_xy_grid(
+                    rgb,
+                    cal,
+                    z_plane_m=grid_z,
+                    show_ee_crosshair=(cam_name == self.meta.wrist_cam_name),
+                )
             imgs[cam_name] = rgb
         return 200, state, imgs
 
@@ -377,6 +382,7 @@ class SimPlugin(plugin.SimPlugin):
                 float(payload["y"]),
                 z_grasp=float(payload.get("z_grasp", 0.014)),
                 jaw_yaw_deg=None if yaw_raw is None else float(yaw_raw),
+                refine=bool(payload.get("refine", False)),
             )
         elif kind == "place_at":
             ok, err, note = self.controller.start_place_at(

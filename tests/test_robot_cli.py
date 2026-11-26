@@ -117,6 +117,11 @@ def test_cli_subcommands_and_exit_codes(tmp_path):
         r_paused = _run_cli("--port", str(port), "pick-at", "0.21", "0.03")
         assert r_paused.returncode == 1
         assert json.loads(r_paused.stdout)["error_code"] == "sim_paused"
+        assert requests_seen[-1][2]["refine"] is True
+
+        r_noref = _run_cli("--port", str(port), "pick-at", "0.21", "0.03", "--no-refine")
+        assert r_noref.returncode == 1
+        assert requests_seen[-1][2]["refine"] is False
 
         r_rst = _run_cli("--port", str(port), "reset", "--seed", "2", "--barrier", "on")
         assert r_rst.returncode == 0

@@ -18,7 +18,7 @@ TRAY_CENTER_XY = (0.17, -0.15)
 Z_TABLE = 0.0
 BAR_TOP_Z = 0.020
 CYL_TOP_Z = 0.030
-GRIPPER_OPEN_CMD = 85.0
+GRIPPER_OPEN_CMD = 95.0
 GRIPPER_CLOSED_CMD = 2.0
 BARRIER_POS = (0.18, -0.055, 0.035)
 BARRIER_HALF_EXTENTS = (0.065, 0.005, 0.035)
@@ -288,8 +288,8 @@ def build_scene_spec(
         if geom.name and (
             "jaw_box" in geom.name or "jaw_sph" in geom.name
         ):
-            geom.condim = 4
-            geom.friction = [1.2, 0.02, 0.0001]
+            geom.condim = 6
+            geom.friction = [1.4, 0.03, 0.002]
 
     # Top-cap targets (neutral matte dark-gray body + 1 mm flush high-sat top cap)
     poses = sample_spawn_poses(seed=seed, bar_scale=bar_scale, cyl_scale=cyl_scale)

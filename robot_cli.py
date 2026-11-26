@@ -56,6 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pa.add_argument("y", type=float)
     p_pa.add_argument("--z", dest="z_grasp", type=float, default=0.014)
     p_pa.add_argument("--jaw-yaw", type=float, default=None)
+    p_pa.add_argument("--refine", action=argparse.BooleanOptionalAction, default=True)
     p_pa.add_argument("--wait", action=argparse.BooleanOptionalAction, default=True)
     p_pa.add_argument("--timeout", type=float, default=30.0)
 
@@ -168,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
                     "y": args.y,
                     "z_grasp": float(args.z_grasp),
                     "jaw_yaw": args.jaw_yaw,
+                    "refine": bool(args.refine),
                     "wait": bool(args.wait),
                     "timeout": float(args.timeout),
                 }

@@ -266,6 +266,10 @@ class VisualServoController:
         self._gripper_start_cmd: float = sb.GRIPPER_OPEN_CMD
         self._gripper_goal_cmd: float = sb.GRIPPER_OPEN_CMD
         self._gripper_ticks: int = 0
+        self._pick_at_refine: bool = False
+        self._explicit_jaw_yaw: bool = False
+        self._refine_iters: int = 0
+        self._refine_origin_xy = np.zeros(2, dtype=np.float64)
 
     def has_pending_trajectory(self) -> bool:
         """Returns True while joint waypoints remain in the execution queue."""
@@ -594,6 +598,7 @@ class VisualServoController:
         *,
         z_grasp: float = 0.014,
         jaw_yaw_deg: float | None = None,
+        refine: bool = False,
     ) -> tuple[bool, str | None, str]:
         xf, yf, zg = float(x), float(y), float(z_grasp)
         z_hover = min(max(zg + 0.055, 0.068), 0.082)
@@ -657,6 +662,11 @@ class VisualServoController:
         self._desired_close_yaw = (
             None if eff_yaw_deg is None else float(np.deg2rad(eff_yaw_deg))
         )
+        self._pick_at_refine = bool(refine)
+        self._explicit_jaw_yaw = jaw_yaw_deg is not None
+        self._refine_iters = 0
+        self._refine_origin_xy = np.array([xf, yf], dtype=np.float64)
+        self._prev_yaw = None
         self.fsm_state = "MOVE_TO_HOVER"
         self._settle_ticks = 0
         self.status_note = f"Picking at ({xf:.3f}, {yf:.3f})"
@@ -819,6 +829,10 @@ class VisualServoController:
             if not self._traj and self._settle_ticks >= 2:
                 return self.meta.wrist_cam_name
             return None
+        if self.fsm_state == "PICK_AT_REFINE":
+            if not self._traj and self._settle_ticks >= 2:
+                return self.meta.wrist_cam_name
+            return None
         if (
             self.fsm_state == "DESCEND_AND_GRASP"
             and self._descend_stage == "descending"
@@ -902,6 +916,75 @@ class VisualServoController:
         gripper_cmd_meas: float,
     ) -> vp.VisionDetection | None:
         """Processes a camera image and updates the visual servoing state machine."""
+        if self.fsm_state == "PICK_AT_REFINE" and cam_name == self.meta.wrist_cam_name:
+            h_img, w_img = rgb.shape[:2]
+            calib = vp.compute_camera_calib(
+                self.model,
+                self.fk_data,
+                self.meta,
+                cam_name,
+                q_arm_meas,
+                gripper_cmd_meas,
+                w_img,
+                h_img,
+            )
+            det = vp.detect_nearest_object_in_wrist_rgb(
+                rgb,
+                calib,
+                self._refine_origin_xy,
+                z_default_m=self._target_grasp_z,
+                bar_scale=self.bar_scale,
+                cyl_scale=self.cyl_scale,
+                max_offset_m=0.045,
+                prev_yaw_rad=self._prev_yaw,
+            )
+            if det.status != "OK":
+                self._start_descend()
+                return det
+
+            rx = float(
+                np.clip(
+                    np.clip(det.x_m, self._refine_origin_xy[0] - 0.040, self._refine_origin_xy[0] + 0.040),
+                    0.10,
+                    0.27,
+                )
+            )
+            ry = float(
+                np.clip(
+                    np.clip(det.y_m, self._refine_origin_xy[1] - 0.040, self._refine_origin_xy[1] + 0.040),
+                    -0.22,
+                    0.14,
+                )
+            )
+            self._target_xy = np.array([rx, ry], dtype=np.float64)
+            self._prev_yaw = det.yaw_rad
+            if not self._explicit_jaw_yaw and det.anisotropy >= 1.8:
+                self._desired_close_yaw = _wrap_pi(det.yaw_rad + 0.5 * np.pi)
+
+            ee_pos, _ = self._ee_fk(q_arm_meas)
+            xy_err_m = float(np.hypot(rx - ee_pos[0], ry - ee_pos[1]))
+            if xy_err_m < 0.002 or self._refine_iters >= 4:
+                self._start_descend()
+                return det
+
+            self._refine_iters += 1
+            z_hover = min(max(self._target_grasp_z + 0.055, 0.068), 0.082)
+            next_xy = ee_pos[:2] + 0.75 * (self._target_xy - ee_pos[:2])
+            q_next = solve_so101_ik(
+                self.model,
+                self.fk_data,
+                self.meta,
+                np.array([next_xy[0], next_xy[1], z_hover], dtype=np.float64),
+                q_seed=q_arm_meas,
+                approach_dir_world=(0.0, 0.0, -1.0),
+                jaw_yaw_rad=self._desired_close_yaw,
+                q_posture=q_arm_meas,
+            )
+            self._enqueue_waypoints(np.vstack([q_arm_meas, q_next]), max_vel=0.8)
+            self._settle_ticks = 0
+            self.status_note = f"Refining #{self._refine_iters}: dXY={xy_err_m * 1000.0:.2f} mm"
+            return det
+
         if self._action_mode not in ("", "pick_named"):
             return None
         target = self.current_target or "target_bar"
@@ -1145,7 +1228,13 @@ class VisualServoController:
                 self._finish_action(True, None, "Gripper updated")
         elif self.fsm_state == "MOVE_TO_HOVER" and self._settle_ticks >= 3:
             if self._action_mode == "pick_at":
-                self._start_descend()
+                if self._pick_at_refine:
+                    self.fsm_state = "PICK_AT_REFINE"
+                    self._refine_iters = 0
+                    self._settle_ticks = 0
+                    self.status_note = "Refining grasp via wrist_cam"
+                else:
+                    self._start_descend()
             else:
                 self.fsm_state = "IBVS_ALIGN"
                 self.servo_iter = 0

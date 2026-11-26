@@ -48,9 +48,9 @@ Global flags (before subcommand):
 Subcommands:
 1. `health` — Returns bridge health JSON: `ok`, `error_code`, `sim_alive`, `fsm_state`, `is_busy`, `seed`, `enable_barrier`, `port`.
 2. `status` — Detailed vision-only arm state JSON: `ok`, `error_code`, `sim_time`, `fsm_state`, `is_busy`, `status_note`, `action_seq`, `last_action_ok`, `last_error_code`, `ee_pos_m`, `q_arm_rad`, `gripper_meas_pct`, `enable_barrier`, `seed`, `bar_scale`, `cyl_scale`, `config_revision`.
-3. `observe [--cam both|overhead|wrist] [--grid] [--grid-z 0.0] [--out-dir .agent_captures]` — Captures fresh RGB frame(s) and returns all `status` fields plus `images` (`overhead_cam` / `wrist_cam` PNG paths). `--grid` draws calibrated metric `(X, Y)` coordinates on `overhead_cam.png`.
+3. `observe [--cam both|overhead|wrist] [--grid] [--grid-z 0.0] [--out-dir .agent_captures]` — Captures fresh RGB frame(s) and returns all `status` fields plus `images` (`overhead_cam` / `wrist_cam` PNG paths). `--grid` draws calibrated metric `(X, Y)` coordinates on both cameras plus a yellow `+` EE crosshair on `wrist_cam.png`.
 4. `move-ee <x> <y> <z> [--jaw-yaw <deg>] [--pitch auto|down|free] [--wait|--no-wait] [--timeout 30]` — Collision-checked IK move to Cartesian target (`--jaw-yaw` requires `pitch=down` or `pitch=auto` with `z <= 0.088` m).
-5. `pick-at <x> <y> [--z <grasp_z>] [--jaw-yaw <deg>] [--wait|--no-wait] [--timeout 30]` — Opens gripper, moves above `(x, y)`, descends to `grasp_z` (default `0.014` m), closes gripper with slip check, lifts cleanly.
+5. `pick-at <x> <y> [--z <grasp_z>] [--jaw-yaw <deg>] [--refine|--no-refine] [--wait|--no-wait] [--timeout 30]` — Opens gripper, moves above `(x, y)`, optionally refines `< 2 mm` using `wrist_cam` (enabled by default for upright caps and dark fallen bodies), descends to `grasp_z` (default `0.014` m), closes gripper with slip check, lifts cleanly.
 6. `place-at <x> <y> [--z <drop_z>] [--wait|--no-wait] [--timeout 30]` — Transits safely over barrier/obstacles, lowers to `drop_z` (default `0.032` m), opens gripper, retreats upward.
 7. `gripper <open_pct> [--wait|--no-wait] [--timeout 10]` — Sets gripper opening `0` (closed) to `100` (open).
 8. `pick-named <bar|cyl|auto> [--wait|--no-wait] [--timeout 120]` — Runs built-in visual servoing pick-and-place pipeline for `bar`, `cyl`, or `auto`.

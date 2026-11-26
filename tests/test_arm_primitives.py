@@ -187,3 +187,61 @@ def test_pick_at_is_not_hijacked_by_vision_ticks_during_descent():
 
     assert ctrl.last_action_ok is True
     assert data.body("target_cyl").xpos[2] > 0.08
+
+
+def _pump_with_vision(model, data, meta, ctrl, max_steps: int = 6000):
+    ren = mujoco.Renderer(model, height=240, width=320)
+    try:
+        for step in range(max_steps):
+            if step % 10 == 0:
+                q_m = data.qpos[list(meta.arm_qpos_indices)].copy()
+                g_m = sb.gripper_qpos_to_cmd(
+                    meta, float(data.joint(meta.gripper_joint_name).qpos[0])
+                )
+                q_c, g_c = ctrl.step_control(q_m, g_m, dt_s=0.02)
+                for i, aname in enumerate(meta.arm_actuator_names):
+                    data.actuator(aname).ctrl = float(q_c[i])
+                data.actuator(meta.gripper_actuator_name).ctrl = sb.gripper_cmd_to_ctrl(
+                    meta, g_c
+                )
+            mujoco.mj_step(model, data)
+            if step % 40 == 0:
+                cam_req = ctrl.needs_camera_frame()
+                if cam_req == meta.wrist_cam_name:
+                    ren.update_scene(data, camera=meta.wrist_cam_name)
+                    rgb = ren.render().copy()
+                    q_m = data.qpos[list(meta.arm_qpos_indices)].copy()
+                    g_m = sb.gripper_qpos_to_cmd(
+                        meta, float(data.joint(meta.gripper_joint_name).qpos[0])
+                    )
+                    ctrl.step_vision(meta.wrist_cam_name, rgb, q_m, g_m)
+            if step >= 20 and not ctrl.is_busy():
+                break
+    finally:
+        ren.close()
+
+
+def test_pick_at_refine_recovers_offset_on_upright_and_fallen_cylinder():
+    # 1) Upright cylinder with coarse ±1.2–1.5 cm hint offset
+    model, data, meta, ctrl = _init_sim(seed=0, enable_barrier=True)
+    cyl_pos = data.body("target_cyl").xpos.copy()
+    ok, err, _ = ctrl.start_pick_at(
+        float(cyl_pos[0]) + 0.015, float(cyl_pos[1]) + 0.012, z_grasp=0.014, refine=True
+    )
+    assert ok and err is None
+    _pump_with_vision(model, data, meta, ctrl, max_steps=6000)
+    assert ctrl.last_action_ok is True
+    assert data.body("target_cyl").xpos[2] > 0.08
+
+    # 2) Tipped cylinder lying horizontally -> Tier 2 dark body refinement + perpendicular yaw
+    model2, data2, meta2, ctrl2 = _init_sim(seed=0, enable_barrier=True)
+    data2.joint("target_cyl_free").qpos[:3] = np.array([0.215, 0.025, 0.015], dtype=np.float64)
+    data2.joint("target_cyl_free").qpos[3:7] = np.array(
+        [np.cos(np.pi / 4), np.sin(np.pi / 4), 0.0, 0.0], dtype=np.float64
+    )
+    mujoco.mj_forward(model2, data2)
+    ok2, err2, _ = ctrl2.start_pick_at(0.225, 0.017, z_grasp=0.014, refine=True)
+    assert ok2 and err2 is None
+    _pump_with_vision(model2, data2, meta2, ctrl2, max_steps=6000)
+    assert ctrl2.last_action_ok is True
+    assert data2.body("target_cyl").xpos[2] > 0.08

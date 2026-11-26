@@ -3,7 +3,7 @@
 import dataclasses
 import pathlib
 import sys
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 import cv2
 import mujoco
@@ -367,6 +367,7 @@ def draw_world_xy_grid(
     y_range: tuple[float, float] = (-0.22, 0.14),
     step_m: float = 0.02,
     major_every: int = 2,
+    show_ee_crosshair: bool = False,
 ) -> np.ndarray:
     """Projects a calibrated metric (X, Y) tabletop grid and tray outline onto an RGB copy."""
     out = np.asarray(rgb, dtype=np.uint8).copy()
@@ -416,13 +417,17 @@ def draw_world_xy_grid(
             col,
             thick,
         )
-        if is_major and p0 is not None and 4 <= p0[0] < w - 40 and 12 <= p0[1] < h - 4:
+        if is_major and p0 is not None and 4 <= p0[0] < w - 12 and 12 <= p0[1] < h - 4:
+            label = f"Y{yv:+.2f}"
+            (tw, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.32, 1)
+            x_txt = int(np.clip(p0[0] - tw // 2, 2, max(2, w - tw - 2)))
+            y_txt = max(11, p0[1] - 4)
             cv2.putText(
                 out,
-                f"Y{yv:+.2f}",
-                (max(2, p0[0] - 38), p0[1] + 10),
+                label,
+                (x_txt, y_txt),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.35,
+                0.32,
                 (15, 95, 165),
                 1,
                 cv2.LINE_AA,
@@ -442,4 +447,158 @@ def draw_world_xy_grid(
             out, calib, corners[k], corners[(k + 1) % 4], (240, 190, 40), 2
         )
 
+    if show_ee_crosshair:
+        ee_uv = _project_world_point(
+            calib, np.array([calib.T_world_ee[0, 3], calib.T_world_ee[1, 3], z], dtype=np.float64)
+        )
+        if ee_uv is not None and 0 <= ee_uv[0] < w and 0 <= ee_uv[1] < h:
+            cv2.drawMarker(
+                out,
+                (int(round(ee_uv[0])), int(round(ee_uv[1]))),
+                (255, 220, 40),
+                markerType=cv2.MARKER_CROSS,
+                markerSize=14,
+                thickness=2,
+            )
+
     return out
+
+
+def _closest_contour_detection(
+    mask: np.ndarray,
+    roi: np.ndarray,
+    calib: CameraCalib,
+    z_plane_m: float,
+    hint_xy: Sequence[float],
+    max_offset_m: float,
+    min_area_px: float,
+    max_area_px: float,
+    prev_yaw_rad: float | None,
+    max_anisotropy: float | None = None,
+) -> VisionDetection | None:
+    h, w = mask.shape[:2]
+    work = np.where(roi > 0, mask, np.uint8(0))
+    contours, _ = cv2.findContours(work, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    hx, hy = float(hint_xy[0]), float(hint_xy[1])
+    best_det: VisionDetection | None = None
+    best_dist = float("inf")
+    roi_bottom = h - int(0.08 * h)
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        if area < min_area_px or area > max_area_px:
+            continue
+        pts = cnt.reshape(-1, 2)
+        if (
+            int(pts[:, 0].min()) < 2
+            or int(pts[:, 1].min()) < 2
+            or int(pts[:, 0].max()) >= (w - 2)
+            or int(pts[:, 1].max()) >= (roi_bottom - 2)
+        ):
+            continue
+        single = np.zeros((h, w), dtype=np.uint8)
+        cv2.drawContours(single, [cnt], -1, 255, thickness=-1)
+        pose = Ibvs.ray_plane_contour_pose(
+            single,
+            calib.fx_px,
+            calib.fy_px,
+            calib.cx_px,
+            calib.cy_px,
+            calib.T_world_cam,
+            z_plane_m,
+            min_area_px=min_area_px,
+            roi_mask=roi,
+            prev_yaw_rad=prev_yaw_rad,
+        )
+        if pose is None:
+            continue
+        if max_anisotropy is not None and float(pose["anisotropy"]) > max_anisotropy:
+            continue
+        dist = float(np.hypot(float(pose["x_m"]) - hx, float(pose["y_m"]) - hy))
+        if dist <= max_offset_m and dist < best_dist:
+            best_dist = dist
+            best_det = VisionDetection(
+                status="OK",
+                x_m=float(pose["x_m"]),
+                y_m=float(pose["y_m"]),
+                z_m=float(pose["z_m"]),
+                yaw_rad=float(pose["yaw_rad"]),
+                anisotropy=float(pose["anisotropy"]),
+                u_px=float(pose.get("u_px", 0.5 * w)),
+                v_px=float(pose.get("v_px", 0.5 * h)),
+                contour_uv=pts.astype(np.float64),
+                reason="ok",
+            )
+    return best_det
+
+
+def detect_nearest_object_in_wrist_rgb(
+    rgb: np.ndarray,
+    calib: CameraCalib,
+    hint_xy: Sequence[float],
+    *,
+    z_default_m: float = 0.015,
+    bar_scale: float = 1.0,
+    cyl_scale: float = 1.0,
+    max_offset_m: float = 0.045,
+    prev_yaw_rad: float | None = None,
+) -> VisionDetection:
+    """Finds the nearest graspable target (colored cap or dark fallen body) to hint_xy."""
+    img = np.asarray(rgb, dtype=np.uint8)
+    h, w = img.shape[:2]
+    roi = build_wrist_roi_mask(w, h, border_px=4)
+
+    # Tier 1: Upright colored top-cap (reject edge-on sideways caps via max_anisotropy)
+    hx, hy = float(hint_xy[0]), float(hint_xy[1])
+    best_cap: VisionDetection | None = None
+    best_cap_dist = float("inf")
+    cap_specs = (
+        ("target_bar", sb.Z_TABLE + sb.BAR_TOP_Z * float(bar_scale), 180.0, None),
+        ("target_cyl", sb.Z_TABLE + sb.CYL_TOP_Z * float(cyl_scale), 140.0, 1.8),
+    )
+    for tname, z_plane, min_area, max_aniso in cap_specs:
+        cap_mask = segment_target_hsv(img, tname)
+        det = _closest_contour_detection(
+            cap_mask,
+            roi,
+            calib,
+            z_plane,
+            hint_xy,
+            max_offset_m,
+            min_area_px=min_area,
+            max_area_px=0.45 * float(w * h),
+            prev_yaw_rad=prev_yaw_rad,
+            max_anisotropy=max_aniso,
+        )
+        if det is not None:
+            d_xy = float(np.hypot(det.x_m - hx, det.y_m - hy))
+            if d_xy < best_cap_dist:
+                best_cap_dist = d_xy
+                best_cap = det
+    if best_cap is not None:
+        return best_cap
+
+    # Tier 2: Fallback for tipped dark body (excludes red barrier and yellow robot)
+    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    is_red = ((h_ch <= 14) | (h_ch >= 166)) & (s_ch >= 75)
+    is_yellow = (h_ch >= 15) & (h_ch <= 42) & (s_ch >= 80)
+    dark_mask = np.where((v_ch <= 58) & (~is_red) & (~is_yellow), np.uint8(255), np.uint8(0))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    dark_mask = cv2.morphologyEx(dark_mask, cv2.MORPH_OPEN, kernel)
+    dark_mask = cv2.morphologyEx(dark_mask, cv2.MORPH_CLOSE, kernel)
+    z_fallback = max(0.012, float(z_default_m))
+    det_dark = _closest_contour_detection(
+        dark_mask,
+        roi,
+        calib,
+        z_fallback,
+        hint_xy,
+        max_offset_m,
+        min_area_px=140.0,
+        max_area_px=0.45 * float(w * h),
+        prev_yaw_rad=prev_yaw_rad,
+    )
+    if det_dark is not None:
+        return det_dark
+
+    return VisionDetection(status="LOST", reason="no_wrist_target_near_hint")
