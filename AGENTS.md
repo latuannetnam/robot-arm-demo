@@ -24,11 +24,11 @@ For full CLI flags, workflows, coordinate frames, and error recovery, read:
 
 ## Physical Workspace Bounds & Guidelines
 
-- **Tabletop & reachable XY workspace:** `x` in `[0.04, 0.34]` m, `y` in `[-0.25, 0.25]` m, `z` in `[0.015, 0.30]` m (`robot_cli.py` enforces safety bounds and IK feasibility before moving).
-- **Sorting tray center:** approximately `(0.17, -0.15)` m; place objects cleanly inside the tray (`z` ~ `0.06`–`0.09` m for drop).
-- **Barrier wall (when enabled):** sits around `y = -0.055` m (height `0.07` m). Use `pick-at` / `place-at` (which plan collision-aware transit heights and 3D paths) or ensure `move-ee` transit stays clear above `z >= 0.14` m when crossing `y = -0.055`.
-- **Gripper orientation (`--jaw-yaw`):** Align `--jaw-yaw <deg>` perpendicular to the bar's long axis for reliable pincher grasps (`bar` is elongated; `cyl` is symmetric). Use `observe` on `wrist_cam.png` for fine sub-millimeter alignment before `pick-at`.
-- **Single-command execution:** Wait for `IDLE` (`wait` or default `--wait`) before issuing the next motion command; run `stop` immediately if you need to abort a motion.
+- **Reachable workspace & table box:** Radial reach `r = hypot(x, y)` in `[0.13, 0.28]` m, `z` in `[0.010, 0.180]` m; `pick-at`/`place-at` table box requires `x` in `[0.10, 0.27]` m and `y` in `[-0.22, 0.14]` m (`robot_cli.py` checks bounds and IK before moving).
+- **Sorting tray center:** approximately `(0.17, -0.15)` m; place objects cleanly inside the tray (`place-at` defaults `--z 0.032` m).
+- **Barrier wall (when enabled):** sits around `y = -0.055` m (height `0.07` m). `pick-at`, `place-at`, and `move-ee` plan collision-aware 3D paths over the barrier.
+- **Gripper orientation (`--jaw-yaw`):** Align `--jaw-yaw <deg>` perpendicular to the bar's long axis for reliable grasps (`bar` is elongated; `cyl` is symmetric). With `move-ee`, `--jaw-yaw` requires `pitch=down` (or `pitch=auto` with `z <= 0.088` m). Use `observe` on `wrist_cam.png` for fine alignment before `pick-at`.
+- **Single-command execution:** Wait for `IDLE` (`wait` or default `--wait`; `pick-named` defaults `--timeout 120`) before issuing the next motion command; run `stop` immediately to abort.
 
 ## Startup Snippet (When Bridge Is Offline)
 

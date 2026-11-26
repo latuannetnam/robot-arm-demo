@@ -46,39 +46,39 @@ Global flags (before subcommand):
 - `--compact` (single-line JSON output)
 
 Subcommands:
-1. `health` — Returns bridge status, `fsm_state`, `sim_paused`, `action_seq`, and `last_error_code`.
-2. `status` — Detailed arm state (`ee_pos`, `ee_quat`, `gripper_open_pct`, `fsm_state`, `busy`, `joints`, scene config: `seed`, `bar_scale`, `cyl_scale`, `enable_barrier`, `config_revision`).
-3. `observe [--cam both|overhead|wrist] [--grid] [--grid-z 0.0] [--out-dir .agent_captures]` — Captures fresh RGB frame(s) and arm state JSON. `--grid` draws calibrated metric `(X, Y)` coordinates on `overhead_cam.png`.
-4. `move-ee <x> <y> <z> [--jaw-yaw <deg>] [--pitch auto|down|free] [--wait|--no-wait] [--timeout 30]` — Collision-checked IK move to Cartesian target.
-5. `pick-at <x> <y> [--z <grasp_z>] [--jaw-yaw <deg>] [--wait|--no-wait] [--timeout 30]` — Opens gripper, moves above `(x, y)`, descends to `grasp_z` (default `0.025`), closes gripper with slip check, lifts cleanly.
-6. `place-at <x> <y> [--z <drop_z>] [--wait|--no-wait] [--timeout 30]` — Transits safely over barrier/obstacles, lowers to `drop_z` (default `0.08`), opens gripper, retreats upward.
+1. `health` — Returns bridge health JSON: `ok`, `error_code`, `sim_alive`, `fsm_state`, `is_busy`, `seed`, `enable_barrier`, `port`.
+2. `status` — Detailed vision-only arm state JSON: `ok`, `error_code`, `sim_time`, `fsm_state`, `is_busy`, `status_note`, `action_seq`, `last_action_ok`, `last_error_code`, `ee_pos_m`, `q_arm_rad`, `gripper_meas_pct`, `enable_barrier`, `seed`, `bar_scale`, `cyl_scale`, `config_revision`.
+3. `observe [--cam both|overhead|wrist] [--grid] [--grid-z 0.0] [--out-dir .agent_captures]` — Captures fresh RGB frame(s) and returns all `status` fields plus `images` (`overhead_cam` / `wrist_cam` PNG paths). `--grid` draws calibrated metric `(X, Y)` coordinates on `overhead_cam.png`.
+4. `move-ee <x> <y> <z> [--jaw-yaw <deg>] [--pitch auto|down|free] [--wait|--no-wait] [--timeout 30]` — Collision-checked IK move to Cartesian target (`--jaw-yaw` requires `pitch=down` or `pitch=auto` with `z <= 0.088` m).
+5. `pick-at <x> <y> [--z <grasp_z>] [--jaw-yaw <deg>] [--wait|--no-wait] [--timeout 30]` — Opens gripper, moves above `(x, y)`, descends to `grasp_z` (default `0.014` m), closes gripper with slip check, lifts cleanly.
+6. `place-at <x> <y> [--z <drop_z>] [--wait|--no-wait] [--timeout 30]` — Transits safely over barrier/obstacles, lowers to `drop_z` (default `0.032` m), opens gripper, retreats upward.
 7. `gripper <open_pct> [--wait|--no-wait] [--timeout 10]` — Sets gripper opening `0` (closed) to `100` (open).
-8. `pick-named <bar|cyl|auto> [--wait|--no-wait] [--timeout 45]` — Runs built-in visual servoing pick-and-place pipeline for `bar`, `cyl`, or `auto`.
+8. `pick-named <bar|cyl|auto> [--wait|--no-wait] [--timeout 120]` — Runs built-in visual servoing pick-and-place pipeline for `bar`, `cyl`, or `auto`.
 9. `nudge` — Slightly perturbs remaining tabletop targets for robustness testing.
 10. `reset [--seed <int>] [--barrier on|off] [--bar-scale <f>] [--cyl-scale <f>] [--defaults]` — Reloads scene with optional config overrides synced back to the Studio UI.
 11. `stop` — Immediately halts active trajectory/FSM motion (`fsm_state -> IDLE`).
-12. `wait [--timeout 30]` — Blocks until the active action finishes (`busy == false`) and returns final action status.
+12. `wait [--timeout 30]` — Blocks until the active action finishes (`is_busy == false`) and returns final action status.
 
 ## 4. Coordinate Frame & Metric Grid Guide
 
 - **World axes (`overhead_cam.png`):**
-  - `+X`: forward from robot base (`[0.04, 0.34]` m).
-  - `+Y`: left side of base (`> 0` is object spawn zone; `< 0` is sorting tray side around `(0.17, -0.15)`).
-  - `+Z`: up (`0.0` = tabletop surface).
+  - `+X`: forward from robot base (`pick-at`/`place-at` table box: `x` in `[0.10, 0.27]` m; radial reach `r = hypot(x, y)` in `[0.13, 0.28]` m).
+  - `+Y`: left side of base (`table box`: `y` in `[-0.22, 0.14]` m; `> 0` is spawn zone, `< 0` is sorting tray around `(0.17, -0.15)` m).
+  - `+Z`: up (`0.0` = tabletop surface; valid reachable `z` in `[0.010, 0.180]` m).
 - **Tray placement coordinates:** `(0.17, -0.15)` is the tray center; offset slightly (`±0.03` m in `x` or `y`) when placing a second object so it does not collide with the first object already in the tray.
-- **`wrist_cam` fine alignment:** After moving to hover `z = 0.09–0.12` m above a target, capture `observe --cam wrist` to confirm the target sits near the camera reticle and jaws align with its narrow axis before calling `pick-at`.
+- **`wrist_cam` fine alignment:** After moving to hover `z = 0.08` m above a target, capture `observe --cam wrist` to confirm the target sits near the camera reticle and jaws align with its narrow axis before calling `pick-at`.
 
 ## 5. Exit Codes & Error Recovery Playbook
 
 - **Exit `0`**: `"ok": true` (command accepted or completed).
-- **Exit `1`**: `"ok": false` with `error.code`:
-  - `workspace_out_of_bounds`: Target `(x, y, z)` exceeds safe envelope; re-read grid and clamp within `x in [0.04, 0.34]`, `y in [-0.25, 0.25]`, `z in [0.015, 0.30]`.
+- **Exit `1`**: `"ok": false` with flat `"error_code"`:
+  - `workspace_out_of_bounds`: Target `(x, y, z)` exceeds safe envelope; re-read grid and clamp within `r = hypot(x, y)` in `[0.13, 0.28]` m, `z` in `[0.010, 0.180]` m, and table box (`x` in `[0.10, 0.27]`, `y` in `[-0.22, 0.14]`) for `pick-at`/`place-at`.
   - `ik_infeasible`: Requested pose + `--jaw-yaw` / `--pitch` unreachable; retry with `--pitch auto` or `--pitch free`, or adjust `(x, y, z)`.
   - `planning_failed`: Obstacle-free path could not be found (often too close to barrier at `y = -0.055`); raise hover `z` or shift `place-at` closer to `(0.17, -0.15)`.
   - `grasp_slip`: Gripper closed with zero grasped width (object missed/slipped); run `observe --grid`, re-center `(x, y)` using `wrist_cam`, adjust `--jaw-yaw`, and retry `pick-at`.
   - `sim_paused`: Simulation is paused in Studio UI; unpause simulation in Studio or restart `studiod.py`, then retry.
   - `busy`: Another action is in flight; run `python robot_cli.py wait` (or `stop` to cancel) before retrying.
-  - `timeout`: Action exceeded `--timeout`; run `wait --timeout 30` or `status` to check progress, or `stop` to abort.
+  - `timeout`: Action exceeded `--timeout`; run `wait --timeout 60` or `status` to check progress, or `stop` to abort.
   - `stopped`: Aborted via `stop`.
-  - `invalid_args`: Fix CLI argument types/ranges (`gripper` expects `0..100`).
+  - `invalid_args`: Fix CLI argument types/ranges (`gripper` expects `0..100`; `move-ee --jaw-yaw` requires `pitch=down` or `pitch=auto` with `z <= 0.088` m).
 - **Exit `2`**: `bridge_unreachable` or CLI syntax error; verify `studiod.py` is running and listening on `127.0.0.1:8765`.

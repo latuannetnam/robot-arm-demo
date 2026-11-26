@@ -74,7 +74,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pn = sub.add_parser("pick-named", parents=[shared], help="Run classic HSV+IBVS pick-and-place")
     p_pn.add_argument("target", choices=("bar", "cyl", "auto"))
     p_pn.add_argument("--wait", action=argparse.BooleanOptionalAction, default=True)
-    p_pn.add_argument("--timeout", type=float, default=45.0)
+    p_pn.add_argument("--timeout", type=float, default=120.0)
 
     sub.add_parser("nudge", parents=[shared], help="Perturb active target pose on table")
 

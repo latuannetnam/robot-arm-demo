@@ -279,7 +279,7 @@ class AgentBridgeServer:
             return self._paused_error()
         req = _QueuedRequest("observe", body)
         self._obs_queue.put(req)
-        if not req.event.wait(timeout=3.0):
+        if not req.event.wait(timeout=6.0):
             return self._paused_error()
         if req.http_status != 200:
             return req.http_status, req.result
@@ -379,7 +379,7 @@ class AgentBridgeServer:
             "pick_named",
         ):
             timeout_s = float(
-                body.get("timeout", 45.0 if action == "pick_named" else 30.0)
+                body.get("timeout", 120.0 if action == "pick_named" else 30.0)
             )
             init_seq = req.result.get("initial_action_seq")
             return self._wait_idle(
