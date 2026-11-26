@@ -132,3 +132,21 @@ def test_cli_subcommands_and_exit_codes(tmp_path):
     r_dead = _run_cli("--port", str(unused_port), "health")
     assert r_dead.returncode == 2
     assert json.loads(r_dead.stdout)["error_code"] == "bridge_unreachable"
+
+
+def test_agent_discovery_docs_exist_and_valid():
+    agents_md = Path("AGENTS.md")
+    assert agents_md.is_file()
+    agents_lines = agents_md.read_text(encoding="utf-8").splitlines()
+    assert len(agents_lines) <= 80
+    agents_txt = "\n".join(agents_lines)
+    assert "robot_cli.py" in agents_txt
+    assert ".agents/skills/so101-robot-control/SKILL.md" in agents_txt
+
+    skill_md = Path(".agents/skills/so101-robot-control/SKILL.md")
+    assert skill_md.is_file()
+    skill_txt = skill_md.read_text(encoding="utf-8")
+    assert skill_txt.startswith("---")
+    fm = skill_txt.split("---", 2)[1]
+    assert "name: so101-robot-control" in fm
+    assert "description:" in fm
