@@ -176,7 +176,7 @@ class AgentBridgeServer:
         self._last_sim_tick = time.monotonic()
         self._sim_time = float(sim_time)
 
-    def is_sim_alive(self, max_stale_s: float = 0.75) -> bool:
+    def is_sim_alive(self, max_stale_s: float = 1.25) -> bool:
         last = self._last_sim_tick
         return last > 0.0 and (time.monotonic() - last) <= max_stale_s
 
@@ -270,7 +270,7 @@ class AgentBridgeServer:
             return self._paused_error()
         req = _QueuedRequest("status")
         self._obs_queue.put(req)
-        if not req.event.wait(timeout=1.5):
+        if not req.event.wait(timeout=2.5):
             return self._paused_error()
         return req.http_status, req.result
 
@@ -302,10 +302,16 @@ class AgentBridgeServer:
         self, timeout_s: float, initial_seq: int | None = None
     ) -> tuple[int, dict[str, Any]]:
         deadline = time.monotonic() + max(0.1, float(timeout_s))
+        paused_streak = 0
         while time.monotonic() < deadline:
             code, st = self.handle_status()
             if code != 200:
+                if st.get("error_code") == "sim_paused" and paused_streak == 0:
+                    paused_streak += 1
+                    time.sleep(0.25)
+                    continue
                 return code, st
+            paused_streak = 0
             seq_advanced = initial_seq is None or int(st.get("action_seq", 0)) > initial_seq
             if not st.get("is_busy", False) and seq_advanced:
                 ok = bool(st.get("last_action_ok", True))

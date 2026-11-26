@@ -143,6 +143,11 @@ def test_bridge_detects_sim_paused_and_busy_409(monkeypatch):
             mj_messages.PostModelEvent(model=handle.model, data=handle.data, path="")
         )
 
+        # A single heavy CPU planning/rendering tick (~0.9s) must not false-trigger sim_paused
+        srv._last_sim_tick = time.monotonic() - 0.9
+        code_ok, ok_data = _http_json(srv.port, "GET", "/health")
+        assert code_ok == 200 and ok_data["sim_alive"] is True
+
         # Force stale sim tick -> paused 503
         srv._last_sim_tick = time.monotonic() - 1.5
         code_h, h_data = _http_json(srv.port, "GET", "/health")

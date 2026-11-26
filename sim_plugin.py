@@ -425,6 +425,8 @@ class SimPlugin(plugin.SimPlugin):
             event.data.actuator(self.meta.gripper_actuator_name).ctrl = (
                 sb.gripper_cmd_to_ctrl(self.meta, g_cmd)
             )
+            if self._bridge is not None:
+                self._bridge.mark_sim_tick(float(event.data.time))
 
     @messages.handler
     def on_post_step(self, event: messages.PostStepEvent) -> None:
@@ -540,6 +542,8 @@ class SimPlugin(plugin.SimPlugin):
                 config_revision=int(self._config_revision),
             )
         )
+        if self._bridge is not None:
+            self._bridge.mark_sim_tick(float(event.data.time))
 
     @messages.handler
     def on_exit(self, event: messages.ExitEvent) -> bool:
